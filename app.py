@@ -453,6 +453,35 @@ def profiler_upload():
     return jsonify(upload=name, filename=filename, rows=len(rows), targets=targets)
 
 
+@app.post("/api/repo-metrics")
+def repo_metrics_upload():
+    """Like /api/profiler, for the lh2-tech/repo-metrics output (slim or detailed CSV, or the .jsonl)."""
+    body = _body()
+    filename = os.path.basename(str(body.get("filename") or "").replace("\\", "/")).strip()
+    suffix = Path(filename).suffix.lower()
+    if suffix not in (".csv", ".jsonl", ".json"):
+        return jsonify(error="upload repo_metrics.csv, repo_metrics_detailed.csv or repo_metrics.jsonl"), 400
+    try:
+        raw = base64.b64decode(str(body.get("data") or ""), validate=True)
+    except (binascii.Error, ValueError):
+        return jsonify(error="the upload is not valid base64"), 400
+    if not raw:
+        return jsonify(error="the file is empty"), 400
+    folder = outputs_for(COMPONENT, PROFILER_UPLOADS)
+    folder.mkdir(parents=True, exist_ok=True)
+    stem = "".join(ch if ch.isalnum() or ch in "-._" else "-" for ch in Path(filename).stem).strip("-.")[:80]
+    name = f"{uuid.uuid4().hex}-{stem or 'repo_metrics'}{suffix}"
+    path = folder / name
+    path.write_bytes(raw)
+    try:
+        rows = check_report.load_repo_metrics(path)
+    except MigrationError as exc:
+        path.unlink(missing_ok=True)
+        return jsonify(error=str(exc)), 400
+    targets = {p: check_report.targets_from_repo_metrics(rows, p) for p in ("github", "gitlab", "bitbucket")}
+    return jsonify(upload=name, filename=filename, rows=len(rows), targets=targets)
+
+
 @app.get("/api/archive-zip/<run>")
 def archive_zip(run: str):
     """The whole run as a zip of zips: one zip per target (archive, for-check CSV

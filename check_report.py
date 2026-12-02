@@ -21,6 +21,7 @@ Nothing here may fail a download: every check catches its own errors and records
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 import os
@@ -30,12 +31,16 @@ import subprocess
 import tarfile
 import tempfile
 import threading
+import urllib.parse
 import zipfile
 from datetime import datetime, timezone
 from fractions import Fraction
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
+import repo_id
+import report_metrics
+from for_check import OBJECTS as _OBJECTS, github_web_base
 from migration_api import MigrationError, safe_name
 
 REPORT_NAME = "check-report.json"
@@ -61,8 +66,7 @@ GH_GIT = re.compile(r"^repositories/([^/]+)/([^/]+)\.git(?:/(.*))?$")
 BB_GIT = re.compile(r"^([^/]+)\.git(?:/(.*))?$")
 
 
-class SccMissing(Exception):
-    pass
+SccMissing = report_metrics.SccMissing
 
 
 # ── profiler output ──────────────────────────────────────────────────────────
@@ -208,17 +212,19 @@ def _owner_repo(n: str) -> str:
     return f"{parts[0]}/{parts[-1]}" if len(parts) >= 2 else n
 
 
-def match_repos(repos: List[str], rows: List[dict], provider: str) -> Dict[str, dict]:
+def match_repos(repos: List[str], rows: List[dict], provider: str, key_fn=None,
+                pre: Optional[Dict[str, dict]] = None) -> Dict[str, dict]:
     """{repo: {"row": index or None, "by": "path"|"owner/repo"|"name"|"", "reason": ...}}.
 
     Exact tiers: the full path, then owner/repo (first and last segment), then the bare repo name. A tier matches only
     when its key is unique on *both* sides (one profiler row, one repo of this run); a name shared by two profiler
     rows, or by two repos of the run, is left unmatched and says so. Never fuzzy."""
-    keys = [normalise(profiler_path(r, provider)) for r in rows]
+    key_fn = key_fn or (lambda r: profiler_path(r, provider))
+    keys = [normalise(key_fn(r)) for r in rows]
     repos = list(dict.fromkeys(repos))
     tiers = [("path", lambda n: n), ("owner/repo", _owner_repo), ("name", _bare)]
-    out: Dict[str, dict] = {}
-    used: set = set()
+    out: Dict[str, dict] = dict(pre or {})          # `pre`: matches already made on ids (uid / source_key)
+    used: set = {m["row"] for m in out.values() if m.get("row") is not None}
     for label, fn in tiers:
         prof: Dict[str, List[int]] = {}
         for i, k in enumerate(keys):
@@ -243,6 +249,122 @@ def match_repos(repos: List[str], rows: List[dict], provider: str) -> Dict[str, 
     return out
 
 
+def match_inputs(entries: List[dict], extra_names: Iterable[str], rows: List[dict], provider: str,
+                 key_fn=None) -> Dict[str, dict]:
+    """Match the run's repos to one user input's rows. entries: dicts with `name` and `ids`.
+    Order: repo_uid (unique on both sides), source_key (unique on both sides), then the exact name tiers.
+    -> {name: {"row": index or None, "by": "uid"|"source_key"|"name"|"", "name_tier": ..., "reason": ...}}"""
+    pre: Dict[str, dict] = {}
+    used: set = set()
+    for field, label in (("repo_uid", "uid"), ("source_key", "source_key")):
+        prow: Dict[str, List[int]] = {}
+        for i, r in enumerate(rows):
+            v = str(r.get(field) or "").strip().lower()
+            if v:
+                prow.setdefault(v, []).append(i)
+        mine: Dict[str, int] = {}
+        for e in entries:
+            v = str((e.get("ids") or {}).get(field) or "").lower()
+            if v:
+                mine[v] = mine.get(v, 0) + 1
+        for e in entries:
+            v = str((e.get("ids") or {}).get(field) or "").lower()
+            hits = prow.get(v, []) if v else []
+            if e["name"] in pre or not v:
+                continue
+            if len(hits) == 1 and mine[v] == 1 and hits[0] not in used:
+                pre[e["name"]] = {"row": hits[0], "by": label, "name_tier": "", "reason": ""}
+                used.add(hits[0])
+    names = [e["name"] for e in entries] + [n for n in extra_names if n not in {e["name"] for e in entries}]
+    out = match_repos(names, rows, provider, key_fn, pre)
+    for name, m in out.items():
+        if name not in pre:
+            m["name_tier"] = m.get("by", "")
+            m["by"] = "name" if m.get("row") is not None else ""
+    return out
+
+
+# ── repo-metrics output (lh2-tech/repo-metrics) ──────────────────────────────
+
+SLIM_HEADERS = {
+    "repo": "repo",
+    "logical loc (excludes blanks & comments)": "logical_loc",
+    "non-authored loc (auto-gen + vendored + deps)": "non_authored_loc",
+    "duplication ratio (0.00-1.00)": "duplication_ratio",
+    "non-merge commit count": "non_merge_commits",
+    "builds & tests": "builds_tests",
+}
+RM_FIELDS = ("repo", "platform", "host", "repo_uid", "source_key", "logical_loc", "non_authored_loc", "vendored_loc",
+             "duplication_ratio", "duplication_pct", "non_merge_commits")
+MAX_RM_BYTES = 256 * 1024 * 1024
+
+
+def load_repo_metrics(path) -> List[dict]:
+    """Rows of repo-metrics output: the slim `repo_metrics.csv` (6 headline columns), the detailed
+    `repo_metrics_detailed.csv`, or `repo_metrics.jsonl`. Detected by header / content; rows are normalised to
+    RM_FIELDS (`repo` is owner/path, ids only in the detailed shapes). Raises MigrationError."""
+    path = Path(path)
+    if not path.is_file():
+        raise MigrationError(f"repo-metrics file not found: {path.name}")
+    if path.suffix.lower() not in (".csv", ".jsonl", ".json"):
+        raise MigrationError("the repo-metrics output must be repo_metrics.csv, repo_metrics_detailed.csv "
+                             "or repo_metrics.jsonl")
+    if path.stat().st_size > MAX_RM_BYTES:
+        raise MigrationError("the repo-metrics file is too large")
+    text = path.read_bytes().decode("utf-8-sig", "replace")
+    raw: List[dict] = []
+    try:
+        if path.suffix.lower() in (".jsonl", ".json"):
+            for line in text.splitlines():
+                line = line.strip()
+                if line:
+                    obj = json.loads(line)
+                    if isinstance(obj, dict):
+                        raw.append(obj)
+        else:
+            raw = list(csv.DictReader(io.StringIO(text)))
+    except ValueError as exc:
+        raise MigrationError(f"could not read the repo-metrics file: {str(exc)[:200]}") from None
+    rows = []
+    for r in raw:
+        low = {str(k or "").strip().lower(): ("" if v is None else str(v).strip()) for k, v in r.items()}
+        row = {}
+        for k, v in low.items():
+            row[SLIM_HEADERS.get(k, k)] = v
+        if row.get("repo"):
+            rows.append({k: row.get(k, "") for k in RM_FIELDS})
+    if not rows:
+        raise MigrationError("the repo-metrics file has no repo rows (expected repo_metrics.csv, "
+                             "repo_metrics_detailed.csv or repo_metrics.jsonl with a Repo / repo column)")
+    if not any(r["logical_loc"] != "" or r["non_merge_commits"] != "" for r in rows):
+        raise MigrationError("the file has a repo column but no repo-metrics columns (Logical LOC, Non-Merge Commits)")
+    return rows
+
+
+def rm_key(row: dict) -> str:
+    return row.get("repo", "")
+
+
+def targets_from_repo_metrics(rows: List[dict], provider: str, scope: str = "auto", org: str = "") -> List[str]:
+    """Every repo-metrics repo as a run target for this provider (its `repo` is owner/path; a detailed file's
+    `platform` column, when present, must name this provider)."""
+    out: List[str] = []
+    for row in rows:
+        plat = str(row.get("platform") or "").lower()
+        if plat and not (plat.startswith(provider) or provider.startswith(plat)):
+            continue
+        path = normalise(row.get("repo", ""))
+        if not path:
+            continue
+        if provider == "github" and scope == "org":
+            if org and path.split("/")[0] != org.lower():
+                continue
+            path = path.split("/")[-1]
+        if path not in {t.lower() for t in out}:
+            out.append(path)
+    return out
+
+
 # ── tolerance rule ───────────────────────────────────────────────────────────
 
 def _number(value) -> Optional[float]:
@@ -256,11 +378,11 @@ def _number(value) -> Optional[float]:
 
 
 def compare(migration, profiler, tolerance_pct: float) -> dict:
-    """{"migration", "profiler", "diff_pct", "ok", "reason"}. ok None = not comparable (never a mismatch)."""
+    """{"migration", "input", "diff_pct", "ok", "reason"}. ok None = not comparable (never a mismatch)."""
     m, p = _number(migration), _number(profiler)
-    out = {"migration": m, "profiler": p, "diff_pct": None, "ok": None, "reason": ""}
+    out = {"migration": m, "input": p, "diff_pct": None, "ok": None, "reason": ""}
     if p in (None, 0):
-        out["reason"] = "profiler value is blank or 0: not comparable"
+        out["reason"] = "input value is blank or 0: not comparable"
         return out
     if m is None:
         out["reason"] = out["reason"] or "migration value unknown: not comparable"
@@ -381,7 +503,8 @@ def _records(data) -> List[dict]:
     return []
 
 
-def scan_archive(archive: Path, labels: List[str], work: Optional[Path]) -> Tuple[str, Dict[str, RepoData], List[str]]:
+def scan_archive(archive: Path, labels: List[str], work: Optional[Path],
+                 summary: Optional[dict] = None) -> Tuple[str, Dict[str, RepoData], List[str]]:
     """(kind, {repo label: RepoData}, errors). One streaming pass: reads the repository and PR record files and,
     when `work` is given, unpacks each repo's git data under it. Raises on an archive that does not open."""
     kind = ""
@@ -408,6 +531,13 @@ def scan_archive(archive: Path, labels: List[str], work: Optional[Path]) -> Tupl
     with tarfile.open(archive, "r|*") as tar:
         for ti in tar:
             name = re.sub(r"^(\./)+", "", ti.name)
+            if summary is not None and ti.isfile():     # archive-level file facts, as for-check records them
+                if _OBJECTS.match(name):
+                    summary["objects_count"] = summary.get("objects_count", 0) + 1
+                    summary["objects_bytes"] = summary.get("objects_bytes", 0) + ti.size
+                else:
+                    summary["files_count"] = summary.get("files_count", 0) + 1
+                    summary["files_bytes"] = summary.get("files_bytes", 0) + ti.size
             m = GH_GIT.match(name)
             if m:
                 kind = "github"
@@ -505,10 +635,11 @@ def scan_archive(archive: Path, labels: List[str], work: Optional[Path]) -> Tupl
 # ── per-repo facts ───────────────────────────────────────────────────────────
 
 def pr_stats(prs: List[dict]) -> dict:
-    """PR records -> counts. Merged = merged_at set, or state merged. With metadata = a record that carries its
-    identity (number / iid / id / url) and title, i.e. a real PR record rather than a stub."""
+    """PR records -> counts and sorted number sets. Merged = merged_at set, or state merged. With metadata = a record
+    that carries its identity (number / iid / id / url) and title, i.e. a real PR record rather than a stub."""
     seen = set()
     total = merged = with_meta = 0
+    numbers, merged_numbers, missing = set(), set(), set()
     for rec in prs:
         ident = next((rec.get(k) for k in ("number", "iid", "id", "url", "html_url") if rec.get(k) not in (None, "")),
                      None)
@@ -517,13 +648,23 @@ def pr_stats(prs: List[dict]) -> dict:
             continue
         seen.add(key)
         total += 1
+        num = report_metrics.pr_number(rec)
+        if num is not None:
+            numbers.add(num)
         state = str(rec.get("state") or "").lower()
         metrics = rec.get("metrics") if isinstance(rec.get("metrics"), dict) else {}
-        if rec.get("merged_at") or metrics.get("merged_at") or state == "merged" or rec.get("merged") is True:
+        is_merged = bool(rec.get("merged_at") or metrics.get("merged_at") or state == "merged"
+                         or rec.get("merged") is True)
+        if is_merged:
             merged += 1
+            if num is not None:
+                merged_numbers.add(num)
         if ident is not None and str(rec.get("title") or "").strip():
             with_meta += 1
-    return {"in_archive": total, "merged": merged, "with_metadata": with_meta}
+        elif num is not None:
+            missing.add(num)
+    return {"in_archive": total, "merged": merged, "with_metadata": with_meta, "numbers": sorted(numbers),
+            "merged_numbers": sorted(merged_numbers), "missing_metadata_numbers": sorted(missing)}
 
 
 def visibility_of(meta: dict) -> Optional[str]:
@@ -624,18 +765,6 @@ def checkout(git_dir: Path, sha: str, dest: Path) -> None:
         f"--prefix={dest}/", env=index)
 
 
-def scc_loc(tree: Path) -> int:
-    """Code lines as the profiler counts them: `scc --format json`, summing Code over languages."""
-    exe = shutil.which("scc")
-    if not exe:
-        raise SccMissing("scc not installed")
-    proc = subprocess.run([exe, "--format", "json", str(tree)], capture_output=True, text=True, timeout=SCC_TIMEOUT)
-    if proc.returncode != 0:
-        raise MigrationError("scc failed: " + (proc.stderr or proc.stdout or "")[-300:])
-    data = json.loads(proc.stdout or "[]")
-    return sum(int(r.get("Code") or r.get("code") or 0) for r in data) if isinstance(data, list) else 0
-
-
 # ── the report ───────────────────────────────────────────────────────────────
 
 def _now() -> str:
@@ -652,29 +781,75 @@ def _source_counts(fc_repo: Optional[dict]) -> dict:
     return {}
 
 
+SCHEMA_VERSION = 2
+PROFILER, REPO_METRICS = "profiler", "repo_metrics"
+
+
+def source_host(provider: str, api_base: str = "") -> Optional[str]:
+    """The canonical web host of the run's source (never from a token): github.com, a GitHub Enterprise host, the
+    GitLab host, bitbucket.org."""
+    base = (api_base or "").strip()
+    if provider == "github":
+        base = github_web_base(base or "https://api.github.com")
+    elif provider == "bitbucket" and (not base or "api.bitbucket.org" in base):
+        return "bitbucket.org"
+    elif provider == "gitlab" and not base:
+        base = "https://gitlab.com"
+    host = urllib.parse.urlparse(base if "://" in base else f"https://{base}").hostname if base else None
+    return host.lower() if host else None
+
+
+def _ref_sets(snap: Optional[dict]) -> Tuple[List[str], List[str], List[int]]:
+    """(branches, tags, PR/MR numbers with a head ref) from one for_check snapshot, as sorted sets."""
+    branches, tags, heads = set(), set(), set()
+    for ref in ((snap or {}).get("refs") or {}):
+        if ref.startswith("refs/heads/"):
+            branches.add(ref[len("refs/heads/"):])
+        elif ref.startswith("refs/tags/"):
+            tags.add(ref[len("refs/tags/"):])
+        else:
+            m = re.match(r"refs/(?:pull|merge-requests)/(\d+)/head$", ref)
+            if m:
+                heads.add(int(m.group(1)))
+    return sorted(branches), sorted(tags), sorted(heads)
+
+
+def _blank_or_none(v):
+    return None if v in ("", None) else v
+
+
+def _code(e: dict):
+    total = e["metrics"]["loc"].get("total")
+    return total["code"] if isinstance(total, dict) else None
+
+
 class CheckReport:
-    """The run's check-report.json. Thread safe: GitLab exports run concurrently."""
+    """The run's check-report.json (schema 2). Thread safe: GitLab exports run concurrently."""
 
     def __init__(self, run_dir: Path, provider: str, *, rows: Optional[List[dict]] = None, profiler_file: str = "",
                  loc_tolerance: float = DEFAULT_TOLERANCE, pr_tolerance: float = DEFAULT_TOLERANCE,
                  expected: Iterable[str] = (), log: Callable[[str], None] = lambda _m: None,
-                 loc_fn: Callable[[Path], int] = None):
+                 repo_metrics_rows: Optional[List[dict]] = None, api_base: str = "",
+                 scc_fn: Callable = None, dup_fn: Callable = None):
         self.run_dir = Path(run_dir)
         self.path = self.run_dir / REPORT_NAME
         self.provider = provider
         self.rows = rows or []
-        self.profiler_file = profiler_file
+        self.rm_rows = repo_metrics_rows or []
+        self.profiler_file = profiler_file          # kept for the run log only: never written to the report
+        self.host = source_host(provider, api_base)
         self.loc_tol = float(loc_tolerance)
         self.pr_tol = float(pr_tolerance)
         self.log = log
-        self.loc_fn = loc_fn or (lambda tree: scc_loc(tree))
+        self.scc_fn = scc_fn or report_metrics.scc_json
+        self.dup_fn = dup_fn or report_metrics.duplication
         self.lock = threading.Lock()
         self._mlock = threading.Lock()
         self.entries: Dict[str, dict] = {}
         self.failed: Dict[str, str] = {}
         self.complete = False
         self.expected = list(dict.fromkeys(expected))
-        self._matches = match_repos(self.expected, self.rows, provider) if self.rows else {}
+        self._hint_matches = match_repos(self.expected, self.rows, provider) if self.rows else {}
 
     # previous report (resume): its entries stand until this run re-checks the repo
     def load_previous(self) -> None:
@@ -682,26 +857,30 @@ class CheckReport:
             old = json.loads(self.path.read_text())
         except (OSError, ValueError):
             return
-        for e in old.get("repos", []) if isinstance(old, dict) else []:
-            if isinstance(e, dict) and e.get("repo"):
-                self.entries[e["repo"]] = e
+        repos = old.get("repos") if isinstance(old, dict) and old.get("schema_version") == SCHEMA_VERSION else None
+        for e in (repos or {}).values() if isinstance(repos, dict) else []:
+            if isinstance(e, dict) and e.get("name") and isinstance(e.get("metrics"), dict):
+                self.entries[e["name"]] = e
 
     def previous(self, repo: str, archive: str) -> Optional[dict]:
         e = self.entries.get(repo)
         return e if e and e.get("archive") == archive and not e.get("errors") else None
 
-    def _match(self, repo: str) -> dict:
+    def _row_hint(self, name: str, ids: dict) -> Optional[dict]:
+        """The profiler row this repo most likely is, so its measured branch can be used. The final match (with
+        uniqueness across the whole run) is made when the report is written."""
         if not self.rows:
-            return {"row": None, "by": "", "reason": "no profiler output given"}
+            return None
+        for field in ("repo_uid", "source_key"):
+            v = str(ids.get(field) or "").lower()
+            hits = [r for r in self.rows if v and str(r.get(field) or "").lower() == v]
+            if len(hits) == 1:
+                return hits[0]
         with self._mlock:
-            if repo not in self._matches:
-                # a repo the targets did not name (one archive holding several): matched with the rest
-                self.expected.append(repo)
-                self._matches = match_repos(self.expected, self.rows, self.provider)
-            return self._matches.get(repo) or {"row": None, "by": "", "reason": "no profiler row with this name"}
-
-    def row_for(self, repo: str) -> Optional[dict]:
-        idx = self._match(repo).get("row")
+            if name not in self._hint_matches:
+                self.expected.append(name)
+                self._hint_matches = match_repos(self.expected, self.rows, self.provider)
+            idx = (self._hint_matches.get(name) or {}).get("row")
         return self.rows[idx] if idx is not None else None
 
     # ── recording ──
@@ -713,7 +892,8 @@ class CheckReport:
 
     def check_archive(self, archive: Path, labels: List[str], fc_info: Optional[dict] = None,
                       work_root: Optional[Path] = None, reuse: bool = False) -> List[dict]:
-        """Check every repo in one archive and write the report. Never raises."""
+        """Check every repo in one archive and write the report. Never raises. Returns the entries as the report
+        shows them (with the user-input comparisons)."""
         entries: List[dict] = []
         try:
             entries = self._check_archive(Path(archive), labels, fc_info, work_root, reuse)
@@ -724,31 +904,40 @@ class CheckReport:
                 e["valid"], e["valid_reason"] = None, "the check itself failed (see errors)"
         with self.lock:
             for e in entries:
-                self.failed.pop(e["repo"], None)
-                self.entries[e["repo"]] = e
+                self.failed.pop(e["name"], None)
+                self.entries[e["name"]] = e
             try:
                 self._write()
             except Exception as exc:
                 self.log(f"  warning: could not write {REPORT_NAME} ({type(exc).__name__}: {exc})")
-        return entries
+            try:
+                views = {v["name"]: v for v in self._analyse()["views"]}
+                return [views.get(e["name"], e) for e in entries]
+            except Exception:
+                return entries
 
-    def _blank(self, repo: str, archive: str, errors=None) -> dict:
-        match = self._match(repo)
-        row = self.rows[match["row"]] if match.get("row") is not None else None
+    def _blank(self, name: str, archive: str, errors=None) -> dict:
+        ids = repo_id.compute(None, remote=name, host=self.host)
         return {
-            "repo": repo, "archive": archive,
-            "profiler_repo": profiler_path(row, self.provider) if row else None,
-            "profiler_match": match.get("by") or None,
-            "profiler_match_reason": "" if row else match.get("reason", ""),
+            "name": name, "archive": archive,
+            "ids": {k: ids[k] for k in repo_id.FIELDS},
             "valid": None, "valid_reason": "",
             "visibility": None, "visibility_source": "", "visibility_reason": "",
-            "prs": {"source_total": None, "in_archive": None, "merged": None, "with_metadata": None,
-                    "count_match": None, "files": []},
-            "loc": {"migration": None, "profiler": None, "diff_pct": None, "ok": None, "branch": None,
-                    "commit": None, "reason": ""},
-            "merged_prs": {"migration": None, "profiler": None, "profiler_field": None, "diff_pct": None,
-                           "ok": None, "reason": ""},
-            "mismatch_reasons": [], "notes": [], "errors": list(errors or []), "checked_at": _now(),
+            "metrics": {
+                "loc": {"scc_version": None, "branch": None, "commit": None, "total": None, "by_language": None,
+                        "reason": ""},
+                "vendored_loc": None, "non_authored_loc": None,
+                "commits": {"total": None, "non_merge": None, "merge": None},
+                "prs": {"in_archive": None, "merged": None, "with_metadata": None, "numbers": [],
+                        "merged_numbers": [], "missing_metadata_numbers": [], "source_total": None,
+                        "count_match": None, "files": []},
+                "duplication": {"ratio": None, "pct": None, "method": None, "reason": ""},
+            },
+            "source": {"counts_before": {}, "counts_after": {},
+                       "refs": {"branches_before": [], "branches_after": [], "tags_before": [], "tags_after": [],
+                                "pr_heads": []},
+                       "files_summary": {}, "errors": []},
+            "notes": [], "errors": list(errors or []), "checked_at": _now(),
         }
 
     def _check_archive(self, archive: Path, labels: List[str], fc_info, work_root, reuse) -> List[dict]:
@@ -761,14 +950,15 @@ class CheckReport:
         work_root.mkdir(parents=True, exist_ok=True)
         work = Path(tempfile.mkdtemp(prefix=".check-", dir=work_root))
         try:
+            files_summary: dict = {}
             try:
-                kind, found, scan_errors = scan_archive(archive, labels, work)
+                kind, found, scan_errors = scan_archive(archive, labels, work, files_summary)
             except (tarfile.TarError, OSError, EOFError, zipfile.BadZipFile) as exc:
                 out = []
                 for label in labels:
                     e = self._blank(label, archive.name)
                     e["valid"], e["valid_reason"] = False, f"archive does not open: {type(exc).__name__}: {exc}"
-                    self._finish_entry(e, None, None)
+                    self._source(e, fc_repos.get(normalise(label)), fc_info, files_summary)
                     out.append(e)
                 return out
             names = list(labels) + [k for k in found if k not in labels]
@@ -776,10 +966,12 @@ class CheckReport:
             for label in names:
                 rd = found.get(label)
                 e = self._blank(label, archive.name, errors=scan_errors)
+                fc_repo = fc_repos.get(normalise(label))
                 try:
-                    self._fill(e, rd, kind, fc_repos.get(normalise(label)), work)
+                    self._fill(e, rd, kind, fc_repo, work)
                 except Exception as exc:
                     e["errors"].append(f"{type(exc).__name__}: {str(exc)[:300]}")
+                self._source(e, fc_repo, fc_info, files_summary)
                 out.append(e)
                 if rd is not None:          # free the disk as soon as each repo is done
                     for p in (rd.git, rd.bundle):
@@ -789,9 +981,27 @@ class CheckReport:
         finally:
             shutil.rmtree(work, ignore_errors=True)
 
+    def _source(self, e: dict, fc_repo: Optional[dict], fc_info: Optional[dict], files_summary: dict) -> None:
+        """What for_check recorded, as sets: counts, ref names, the archive's file summary, its errors."""
+        try:
+            src = e["source"]
+            fc_repo = fc_repo or {}
+            for tag in ("before", "after"):
+                snap = fc_repo.get(tag) or {}
+                src[f"counts_{tag}"] = {k: _blank_or_none(v) for k, v in sorted((snap.get("counts") or {}).items())}
+                b, t, _h = _ref_sets(snap)
+                src["refs"][f"branches_{tag}"], src["refs"][f"tags_{tag}"] = b, t
+                src["errors"] += [f"{tag}: {m}" for m in snap.get("errors", [])]
+            heads = _ref_sets(fc_repo.get("after") or {})[2] or _ref_sets(fc_repo.get("before") or {})[2]
+            src["refs"]["pr_heads"] = heads
+            src["errors"] += list((fc_info or {}).get("errors", []))
+            src["files_summary"] = dict(files_summary)
+        except Exception as exc:
+            e["errors"].append(f"source section: {type(exc).__name__}: {str(exc)[:200]}")
+
     def _fill(self, e: dict, rd: Optional[RepoData], kind: str, fc_repo: Optional[dict], work: Path) -> None:
-        row = self.row_for(e["repo"])
         source = _source_counts(fc_repo)
+        m = e["metrics"]
         # 2. visibility
         vis = visibility_of(rd.meta) if rd else None
         if vis:
@@ -802,23 +1012,22 @@ class CheckReport:
             e["visibility_reason"] = "no repository record in the archive and no source snapshot"
         # 3. PRs
         if rd is not None:
-            stats = pr_stats(rd.prs)
-            e["prs"].update(stats, files=list(rd.pr_files))
+            m["prs"].update(pr_stats(rd.prs), files=list(rd.pr_files))
             if not rd.pr_files:
                 e["notes"].append("no PR record file in the archive: 0 PRs counted")
         total = _number(source.get("prs"))
-        e["prs"]["source_total"] = total
-        if total is not None and e["prs"]["in_archive"] is not None:
-            e["prs"]["count_match"] = e["prs"]["in_archive"] == total
-            if not e["prs"]["count_match"]:
-                e["notes"].append(f"archive has {e['prs']['in_archive']} PR record(s), the source reported {total}")
-        # 1. valid, and 4. LOC from the same checkout
+        m["prs"]["source_total"] = total
+        if total is not None and m["prs"]["in_archive"] is not None:
+            m["prs"]["count_match"] = m["prs"]["in_archive"] == total
+            if not m["prs"]["count_match"]:
+                e["notes"].append(f"archive has {m['prs']['in_archive']} PR record(s), the source reported {total}")
+        # 1. valid
         git_dir = None
         if rd is None:
             e["valid"], e["valid_reason"] = False, f"repo not found in the archive ({kind or 'unknown layout'})"
         elif rd.bundle is not None:
             try:
-                git_dir = git_from_bundle(rd.bundle, work / f"bundle-{safe_name(e['repo'])}.git")
+                git_dir = git_from_bundle(rd.bundle, work / f"bundle-{safe_name(e['name'])}.git")
             except Exception as exc:
                 e["valid"], e["valid_reason"] = False, f"project.bundle unreadable: {str(exc)[:200]}"
         elif rd.git is not None:
@@ -828,69 +1037,169 @@ class CheckReport:
             e["valid_reason"] = {"github": "no git data in the archive (repositories/<owner>/<repo>.git missing)",
                                  "gitlab": "no project.bundle in the archive",
                                  }.get(kind, "no git data in the archive")
-        if git_dir is not None:
-            branches = []
-            if row:
-                branches = [row.get("measured_branch", ""), row.get("default_branch", "")]
-            if rd and rd.meta:
-                mb = rd.meta.get("mainbranch")
-                branches.append(rd.meta.get("default_branch") or (mb.get("name") if isinstance(mb, dict) else ""))
-            try:
-                branch, sha, note = resolve_commit(git_dir, [b for b in branches if b])
-            except MigrationError as exc:
-                branch, sha, note = "", "", str(exc)
-            if not sha:
-                e["valid"], e["valid_reason"] = False, ("git cannot read a commit from the archive's git data"
-                                                        + (f" ({note})" if note else ""))
-            else:
-                e["valid"], e["valid_reason"] = True, ""
-                if note:
-                    e["notes"].append(note)
-                e["loc"]["branch"], e["loc"]["commit"] = branch, sha
-                if row is not None:
-                    self._measure(e, git_dir, sha, work)
-        self._finish_entry(e, row, rd)
+        # the declared default branch: the archive's own record, else what the source said. Never the measured one.
+        declared = ""
+        if rd and rd.meta:
+            mb = rd.meta.get("mainbranch")
+            declared = str(rd.meta.get("default_branch") or (mb.get("name") if isinstance(mb, dict) else "") or "")
+        declared = declared or str(source.get("default_branch") or "")
+        if declared and not SAFE_BRANCH.fullmatch(declared):
+            declared = ""
+        # ids, from the archive's git data as it is now (before any redaction)
+        try:
+            ids = repo_id.compute(str(git_dir) if git_dir is not None else None, remote=e["name"],
+                                  host=self.host, default_branch=declared or None)
+            e["ids"] = {k: ids[k] for k in repo_id.FIELDS}
+        except Exception as exc:
+            e["errors"].append(f"ids: {type(exc).__name__}: {str(exc)[:200]}")
+        if git_dir is None:
+            return
+        row = self._row_hint(e["name"], e["ids"])
+        branches = ([row.get("measured_branch", ""), row.get("default_branch", "")] if row else []) + [declared]
+        try:
+            branch, sha, note = resolve_commit(git_dir, [b for b in branches if b])
+        except MigrationError as exc:
+            branch, sha, note = "", "", str(exc)
+        if not sha:
+            e["valid"], e["valid_reason"] = False, ("git cannot read a commit from the archive's git data"
+                                                    + (f" ({note})" if note else ""))
+            return
+        e["valid"], e["valid_reason"] = True, ""
+        if note:
+            e["notes"].append(note)
+        m["loc"]["branch"], m["loc"]["commit"] = branch, sha
+        try:
+            m["commits"] = report_metrics.commit_counts(lambda *a: git(git_dir, *a), sha)
+        except Exception as exc:
+            e["errors"].append(f"commits: {type(exc).__name__}: {str(exc)[:200]}")
+        self._measure(e, git_dir, sha, work)
 
     def _measure(self, e: dict, git_dir: Path, sha: str, work: Path) -> None:
-        tree = work / f"tree-{safe_name(e['repo'])}"
+        """LOC (every scc column, three scc runs) and duplication of the measured branch's checkout."""
+        m = e["metrics"]
+        tree = work / f"tree-{safe_name(e['name'])}"
         try:
             checkout(git_dir, sha, tree)
-            e["loc"]["migration"] = self.loc_fn(tree)
-        except SccMissing as exc:
-            e["loc"]["reason"] = str(exc)
+            try:
+                res = report_metrics.loc_metrics(tree, self.scc_fn)
+                m["loc"].update(res["loc"])
+                m["vendored_loc"], m["non_authored_loc"] = res["vendored_loc"], res["non_authored_loc"]
+            except SccMissing as exc:
+                m["loc"]["reason"] = str(exc)
+            except Exception as exc:
+                m["loc"]["reason"] = f"could not measure LOC: {type(exc).__name__}: {str(exc)[:200]}"
+            try:
+                m["duplication"] = {**{"reason": ""}, **self.dup_fn(tree)}
+            except Exception as exc:
+                m["duplication"]["reason"] = f"duplication not measurable: {type(exc).__name__}: {str(exc)[:160]}"
         except Exception as exc:
-            e["loc"]["reason"] = f"could not measure LOC: {type(exc).__name__}: {str(exc)[:200]}"
+            m["loc"]["reason"] = f"could not check out the branch: {type(exc).__name__}: {str(exc)[:200]}"
         finally:
             shutil.rmtree(tree, ignore_errors=True)
             (tree.parent / f"{tree.name}.index").unlink(missing_ok=True)
 
-    def _finish_entry(self, e: dict, row: Optional[dict], rd: Optional[RepoData]) -> None:
-        """The profiler comparisons and the mismatch verdict, from what is recorded in the entry."""
-        if row is None:
-            row = self.row_for(e["repo"])
-        reasons = []
-        if e["valid"] is False:
-            reasons.append(f"invalid: {e['valid_reason']}")
-        if row is not None:
-            loc = compare(e["loc"]["migration"], row.get("loc"), self.loc_tol)
-            e["loc"].update(profiler=loc["profiler"], diff_pct=loc["diff_pct"], ok=loc["ok"])
-            if loc["ok"] is None and not e["loc"]["reason"]:
-                e["loc"]["reason"] = loc["reason"]
-            field = "merged_prs"
-            if row.get("merged_prs", "") == "":
-                field = "local_merges"
-                e["notes"].append("profiler merged_prs is blank: compared with local_merges (merge commits in "
-                                  "the history), which is not the same thing as merged PRs")
-            mp = compare(e["prs"]["merged"], row.get(field), self.pr_tol)
-            e["merged_prs"].update(migration=mp["migration"], profiler=mp["profiler"], profiler_field=field,
-                                   diff_pct=mp["diff_pct"], ok=mp["ok"], reason=mp["reason"])
-            if loc["ok"] is False:
-                reasons.append(f"loc {abs(loc['diff_pct'])}% below profiler ({loc['migration']} vs {loc['profiler']})")
-            if mp["ok"] is False:
-                reasons.append(f"merged PRs {abs(mp['diff_pct'])}% below profiler {field} "
-                               f"({mp['migration']} vs {mp['profiler']})")
-        e["mismatch_reasons"] = reasons
-        e["notes"] = list(dict.fromkeys(e["notes"]))
+    # ── comparisons with the user's input ──
+    def _vs_profiler(self, e: dict, row: dict, match: dict) -> Tuple[dict, List[str]]:
+        m, reasons = e["metrics"], []
+        loc = compare(_code(e), row.get("loc"), self.loc_tol)
+        field = "merged_prs"
+        notes = []
+        if row.get("merged_prs", "") == "":
+            field = "local_merges"
+            notes.append("profiler merged_prs is blank: compared with local_merges (merge commits in "
+                         "the history), which is not the same thing as merged PRs")
+        mp = compare(m["prs"]["merged"], row.get(field), self.pr_tol)
+        cm = compare(m["commits"]["total"], row.get("total_commits"), self.loc_tol)
+        cm["reason"] = cm["reason"] or "informational: not part of the mismatch verdict"
+        if loc["ok"] is None and m["loc"].get("reason"):
+            loc["reason"] = m["loc"]["reason"]
+        if loc["ok"] is False:
+            reasons.append(f"loc {abs(loc['diff_pct'])}% below profiler ({loc['migration']} vs {loc['input']})")
+        if mp["ok"] is False:
+            reasons.append(f"merged PRs {abs(mp['diff_pct'])}% below profiler {field} "
+                           f"({mp['migration']} vs {mp['input']})")
+        out = {"matched_by": match["by"], "input_repo": profiler_path(row, self.provider),
+               "loc": {k: loc[k] for k in ("migration", "input", "diff_pct", "ok", "reason")},
+               "merged_prs": {**{k: mp[k] for k in ("migration", "input", "diff_pct", "ok", "reason")},
+                              "input_field": field},
+               "commits": {k: cm[k] for k in ("migration", "input", "diff_pct", "ok", "reason")}}
+        e["_notes"] = notes
+        return out, reasons
+
+    def _vs_repo_metrics(self, e: dict, row: dict, match: dict) -> Tuple[dict, List[str]]:
+        m, reasons = e["metrics"], []
+        out = {"matched_by": match["by"], "input_repo": row.get("repo")}
+        pairs = (("logical_loc", _code(e), "logical LOC"),
+                 ("non_authored_loc", m["non_authored_loc"], "non-authored LOC"),
+                 ("non_merge_commits", m["commits"]["non_merge"], "non-merge commits"))
+        for key, mine, label in pairs:
+            c = compare(mine, row.get(key), self.loc_tol)
+            out[key] = {k: c[k] for k in ("migration", "input", "diff_pct", "ok", "reason")}
+            if c["ok"] is False:
+                reasons.append(f"{label} {abs(c['diff_pct'])}% below repo-metrics ({c['migration']} vs {c['input']})")
+        mine, theirs = _number(m["duplication"].get("ratio")), _number(row.get("duplication_ratio"))
+        out["duplication_ratio"] = {
+            "migration": mine, "input": theirs,
+            "diff": round(mine - theirs, 4) if mine is not None and theirs is not None else None, "ok": None,
+            "reason": "informational: duplication engines may differ, never a mismatch"}
+        return out, reasons
+
+    def _analyse(self) -> dict:
+        """Matching, comparisons and verdicts over every entry, from what is recorded in them."""
+        entries = sorted(self.entries.values(), key=lambda e: e["name"])
+        pending = [n for n in dict.fromkeys(list(self.failed) + self.expected) if n not in self.entries]
+        matches = {}
+        if self.rows:
+            matches[PROFILER] = match_inputs(entries, pending, self.rows, self.provider)
+        if self.rm_rows:
+            matches[REPO_METRICS] = match_inputs(entries, pending, self.rm_rows, self.provider, rm_key)
+        by_uid: Dict[str, List[dict]] = {}
+        for e in entries:
+            if e["ids"].get("repo_uid"):
+                by_uid.setdefault(e["ids"]["repo_uid"], []).append(e)
+        views = []
+        for e in entries:
+            v = {**e, "ids": dict(e["ids"]), "notes": list(e.get("notes", [])), "errors": list(e.get("errors", []))}
+            v.pop("_notes", None)
+            reasons = []
+            if v["valid"] is False:
+                reasons.append(f"invalid: {v['valid_reason']}")
+            vs = {}
+            for kind, rows, fn in ((PROFILER, self.rows, self._vs_profiler),
+                                   (REPO_METRICS, self.rm_rows, self._vs_repo_metrics)):
+                if not rows:
+                    continue
+                mt = matches[kind].get(v["name"]) or {"row": None, "by": ""}
+                if mt.get("row") is None:
+                    continue
+                tmp = dict(v)
+                vs[kind], rs = fn(tmp, rows[mt["row"]], mt)
+                reasons += rs
+                v["notes"] += tmp.pop("_notes", [])
+            v["notes"] = list(dict.fromkeys(v["notes"]))
+            twins = [o["name"] for o in by_uid.get(v["ids"].get("repo_uid") or "", []) if o["name"] != v["name"]]
+            if twins:
+                v["notes"].append("same repo_uid as " + ", ".join(sorted(twins)) + " (other source, or a copy)")
+            if self.rows or self.rm_rows:
+                v["vs_user_input"] = vs
+            v["mismatch_reasons"] = reasons
+            views.append(v)
+        return {"views": views, "matches": matches, "by_uid": by_uid, "pending": pending}
+
+    @staticmethod
+    def _keys(views: List[dict]) -> Dict[str, str]:
+        """name -> key: repo_uid, else (uid null or already taken by another repo) source_key, else n-<hash(name)>."""
+        used: set = set()
+        out = {}
+        for v in views:
+            ids = v["ids"]
+            for cand in (ids.get("repo_uid"), ids.get("source_key"),
+                         "n-" + hashlib.sha256(v["name"].encode()).hexdigest()[:16]):
+                if cand and cand not in used:
+                    used.add(cand)
+                    out[v["name"]] = cand
+                    break
+        return out
 
     # ── final pass ──
     def finish(self, extras_root: Optional[Path] = None) -> dict:
@@ -899,7 +1208,6 @@ class CheckReport:
             for e in self.entries.values():
                 try:
                     self._from_extras(e, extras_root)
-                    self._finish_entry(e, None, None)
                 except Exception as exc:
                     e["errors"].append(f"final pass: {type(exc).__name__}: {str(exc)[:200]}")
             self.complete = True
@@ -908,7 +1216,7 @@ class CheckReport:
     def _from_extras(self, e: dict, extras_root: Optional[Path]) -> None:
         if not extras_root or not Path(extras_root).is_dir():
             return
-        dirs = [Path(extras_root) / safe_name(e["repo"]), Path(extras_root) / safe_name(_bare(e["repo"]))]
+        dirs = [Path(extras_root) / safe_name(e["name"]), Path(extras_root) / safe_name(_bare(e["name"]))]
         d = next((p for p in dirs if p.is_dir()), None)
         if d is None:
             return
@@ -919,49 +1227,77 @@ class CheckReport:
                 vis = None
             if vis:
                 e["visibility"], e["visibility_source"], e["visibility_reason"] = vis, "extras repo-metadata.json", ""
-        if not e["prs"].get("files") and (d / "pullrequests.json").is_file():
+        prs = e["metrics"]["prs"]
+        if not prs.get("files") and (d / "pullrequests.json").is_file():
             try:
-                prs = _records(json.loads((d / "pullrequests.json").read_text()))
+                recs = _records(json.loads((d / "pullrequests.json").read_text()))
             except (OSError, ValueError) as exc:
                 e["errors"].append(f"extras pullrequests.json: {exc}")
                 return
-            e["prs"].update(pr_stats(prs), files=[f"extras/{d.name}/pullrequests.json"])
+            prs.update(pr_stats(recs), files=[f"extras/{d.name}/pullrequests.json"])
             e["notes"] = [n for n in e["notes"] if not n.startswith("no PR record file")]
-            total = e["prs"].get("source_total")
+            total = prs.get("source_total")
             if total is not None:
-                e["prs"]["count_match"] = e["prs"]["in_archive"] == total
+                prs["count_match"] = prs["in_archive"] == total
 
     # ── output ──
     def to_dict(self) -> dict:
-        entries = list(self.entries.values())
-        matched_rows = set()
-        for e in entries:
-            m = self._match(e["repo"])
-            if m.get("row") is not None:
-                matched_rows.add(m["row"])
-        not_migrated: List[str] = []
-        if self.rows:
-            if self.complete:
-                not_migrated = [profiler_path(r, self.provider) for i, r in enumerate(self.rows)
-                                if i not in matched_rows]
-            else:   # while running only the failures are known; the rest may still come
-                for repo in self.failed:
-                    m = self._match(repo)
-                    if m.get("row") is not None and m["row"] not in matched_rows:
-                        not_migrated.append(profiler_path(self.rows[m["row"]], self.provider))
-        failed_unmatched = [] if self.rows else list(self.failed)
-        return {
-            "mismatch": [e["repo"] for e in entries if e.get("mismatch_reasons")],
-            "not_migrated": not_migrated + failed_unmatched,
-            "not_in_profiler": [e["repo"] for e in entries if self.rows and e.get("profiler_repo") is None],
-            "generated_at": _now(),
+        a = self._analyse()
+        views = a["views"]
+        keys = self._keys(views)
+        data = {
+            "schema_version": SCHEMA_VERSION,
             "run": self.run_dir.name,
-            "complete": self.complete,
             "provider": self.provider,
-            "profiler_file": self.profiler_file or None,
+            "generated_at": _now(),
+            "complete": self.complete,
             "tolerances": {"loc_pct": self.loc_tol, "pr_pct": self.pr_tol},
-            "failed_downloads": [{"repo": r, "error": err} for r, err in self.failed.items()],
-            "repos": entries,
+            # kinds only: never a file name or path
+            "user_input": {"supplied": [k for k, rows in ((PROFILER, self.rows), (REPO_METRICS, self.rm_rows))
+                                        if rows]},
+        }
+        if data["user_input"]["supplied"]:
+            data["check_these_repos"] = self._check_these(a, keys)
+        data["failed_downloads"] = [{"repo": r, "error": err} for r, err in self.failed.items()]
+        data["repos"] = {keys[v["name"]]: v for v in views}
+        return data
+
+    def _check_these(self, a: dict, keys: Dict[str, str]) -> dict:
+        views, matches = a["views"], a["matches"]
+        matched_rows = {k: {m["row"] for n, m in ms.items() if m.get("row") is not None and n in self.entries}
+                        for k, ms in matches.items()}
+        not_migrated: Dict[str, str] = {}
+        for kind, rows in ((PROFILER, self.rows), (REPO_METRICS, self.rm_rows)):
+            if not rows:
+                continue
+            for i, r in enumerate(rows):
+                name = profiler_path(r, self.provider) if kind == PROFILER else r.get("repo", "")
+                if i in matched_rows[kind]:
+                    continue
+                if not self.complete:       # while running only the failures are known; the rest may still come
+                    hit = next((n for n, m in matches[kind].items() if m.get("row") == i and n in self.failed), None)
+                    if hit is None:
+                        continue
+                not_migrated.setdefault(str(r.get("repo_uid") or "") or name.lower(), name)
+        ambiguous, basis = [], {"uid": 0, "source_key": 0, "name": 0}
+        for kind, ms in matches.items():
+            for name, m in ms.items():
+                if m.get("row") is not None and name in self.entries:
+                    basis[m["by"]] += 1
+                elif m.get("reason", "").startswith("ambiguous") and name in self.entries:
+                    ambiguous.append({"repo": name, "input": kind, "reason": m["reason"]})
+        unmatched = [v["name"] for v in views
+                     if all((matches[k].get(v["name"]) or {}).get("row") is None for k in matches)]
+        same = [{"repo_uid": uid, "repos": sorted(o["name"] for o in group)}
+                for uid, group in sorted(a["by_uid"].items()) if len(group) > 1]
+        return {
+            "mismatch": [{"repo": v["name"], "repo_uid": v["ids"].get("repo_uid"), "reasons": v["mismatch_reasons"]}
+                         for v in views if v["mismatch_reasons"]],
+            "not_migrated": sorted(not_migrated.values(), key=str.lower),
+            "not_in_user_input": unmatched,
+            "ambiguous_match": ambiguous,
+            "same_code_other_source": same,
+            "match_basis_counts": basis,
         }
 
     def _write(self) -> dict:
@@ -972,9 +1308,21 @@ class CheckReport:
         return data
 
 
+def lists(data: dict) -> Tuple[List[str], List[str], List[str]]:
+    """(mismatch repo names, not migrated, not in the user's input) of a report. Without user input only the invalid
+    archives are in `mismatch`."""
+    ctr = data.get("check_these_repos")
+    repos = [e for e in (data.get("repos") or {}).values() if isinstance(e, dict)]
+    if isinstance(ctr, dict):
+        return ([m.get("repo") for m in ctr.get("mismatch", [])], list(ctr.get("not_migrated", [])),
+                list(ctr.get("not_in_user_input", [])))
+    return [e.get("name") for e in repos if e.get("mismatch_reasons")], [r["repo"] for r in
+                                                                          data.get("failed_downloads", [])], []
+
+
 def one_line(e: dict) -> str:
     """A log line for one repo's checks."""
-    parts = [e.get("repo", "")]
+    parts = [e.get("name", "")]
     if e.get("valid"):
         parts.append("valid")
     elif e.get("valid") is False:
@@ -982,13 +1330,14 @@ def one_line(e: dict) -> str:
     else:
         parts.append("validity unknown")
     parts.append(e.get("visibility") or "visibility unknown")
-    prs = e.get("prs") or {}
+    m = e.get("metrics") or {}
+    prs = m.get("prs") or {}
     if prs.get("in_archive") is not None:
         src = f" of {prs['source_total']} on the source" if prs.get("source_total") is not None else ""
         parts.append(f"{prs['in_archive']} PR(s){src}, {prs.get('merged')} merged")
-    loc = e.get("loc") or {}
-    if loc.get("migration") is not None:
-        parts.append(f"loc {loc['migration']}" + (f" vs {loc['profiler']}" if loc.get("profiler") is not None else ""))
+    loc = m.get("loc") or {}
+    if isinstance(loc.get("total"), dict):
+        parts.append(f"loc {loc['total']['code']}")
     elif loc.get("reason"):
         parts.append(f"loc: {loc['reason']}")
     if e.get("mismatch_reasons"):
@@ -1004,7 +1353,10 @@ def summary(path: Path) -> Optional[dict]:
         return None
     if not isinstance(data, dict):
         return None
-    reasons = {e.get("repo"): e.get("mismatch_reasons", []) for e in data.get("repos", []) if isinstance(e, dict)}
-    return {k: data.get(k) for k in ("mismatch", "not_migrated", "not_in_profiler", "complete", "run",
-                                     "profiler_file", "tolerances")} | {
-        "reasons": {r: reasons.get(r, []) for r in data.get("mismatch") or []}}
+    mismatch, not_migrated, not_in = lists(data)
+    reasons = {e.get("name"): e.get("mismatch_reasons", []) for e in (data.get("repos") or {}).values()
+               if isinstance(e, dict)}
+    return {"mismatch": mismatch, "not_migrated": not_migrated, "not_in_profiler": not_in,
+            "complete": data.get("complete"), "run": data.get("run"),
+            "has_input": bool((data.get("user_input") or {}).get("supplied")), "tolerances": data.get("tolerances"),
+            "reasons": {r: reasons.get(r, []) for r in mismatch}}

@@ -168,6 +168,7 @@ class JobSpec:
     # check-report.json: the Codebase Profiler output (summary.csv / .xlsx / its .zip) to check each archive against;
     # blank -> validity / visibility / PR checks only. Given with no targets, its repos become the targets.
     profiler_path: str = ""
+    repo_metrics_path: str = ""       # lh2-tech/repo-metrics output (repo_metrics.csv / _detailed.csv / .jsonl)
     loc_tolerance_pct: float = check_report.DEFAULT_TOLERANCE   # migration LOC may be this % below the profiler's
     pr_tolerance_pct: float = check_report.DEFAULT_TOLERANCE    # merged PRs likewise
 
@@ -210,6 +211,8 @@ class JobSpec:
             # the browser names one of the server's own uploads, never a path
             profiler_path=(str(profiler_upload_path(str(data["profiler_upload"])))
                            if str(data.get("profiler_upload") or "").strip() else ""),
+            repo_metrics_path=(str(profiler_upload_path(str(data["repo_metrics_upload"])))
+                               if str(data.get("repo_metrics_upload") or "").strip() else ""),
             loc_tolerance_pct=_pct(data, "loc_tolerance"),
             pr_tolerance_pct=_pct(data, "pr_tolerance"),
         )
@@ -246,6 +249,12 @@ class JobSpec:
                 self.targets = check_report.targets_from_profiler(rows, self.provider, self.scope, self.org)
                 if not self.targets:
                     raise MigrationError("the profiler output names no repository for this provider / org")
+        if self.repo_metrics_path:
+            rm = check_report.load_repo_metrics(self.repo_metrics_path)
+            if not self.targets:
+                self.targets = check_report.targets_from_repo_metrics(rm, self.provider, self.scope, self.org)
+                if not self.targets:
+                    raise MigrationError("the repo-metrics output names no repository for this provider / org")
         cancel_only = self.provider == "bitbucket-dc" and self.dc_action == "cancel"
         if not self.targets and not cancel_only:
             raise MigrationError("give at least one repository / project")
@@ -654,30 +663,37 @@ def _make_checks(spec: JobSpec, dest_dir: Path, log) -> Optional[check_report.Ch
     if spec.provider not in {"github", "gitlab", "bitbucket"}:
         return None
     try:
-        rows, shown = [], ""
-        if spec.profiler_path:
-            src = Path(spec.profiler_path)
-            rows = check_report.load_profiler(src)
-            shown = src.name
+        rows, rm_rows, shown = [], [], ""
+
+        def keep_copy(path: str, prefix: str) -> str:
             # keep the run's own copy beside manifest.json, so the report can always be traced to its input
-            copy = dest_dir / ("profiler-" + safe_name(src.name.split("-", 1)[1] if re.fullmatch(
+            src = Path(path)
+            copy = dest_dir / (prefix + safe_name(src.name.split("-", 1)[1] if re.fullmatch(
                 r"[0-9a-f]{32}-.+", src.name) else src.name))
             if src.resolve() != copy.resolve() and not copy.exists():
                 shutil.copyfile(src, copy)
-            shown = copy.name
+            return copy.name
+
+        if spec.profiler_path:
+            rows = check_report.load_profiler(spec.profiler_path)
+            shown = keep_copy(spec.profiler_path, "profiler-")
+        if spec.repo_metrics_path:
+            rm_rows = check_report.load_repo_metrics(spec.repo_metrics_path)
+            shown = (shown + ", " if shown else "") + keep_copy(spec.repo_metrics_path, "repo-metrics-")
         labels = [check_label(spec, t) for t in spec.targets]
         checks = check_report.CheckReport(dest_dir, spec.provider, rows=rows, profiler_file=shown,
+                                          repo_metrics_rows=rm_rows, api_base=spec.api_base,
                                           loc_tolerance=spec.loc_tolerance_pct, pr_tolerance=spec.pr_tolerance_pct,
                                           expected=labels, log=log)
         if spec.skip_done:
             checks.load_previous()
         checks.record_failure([], "")      # writes the (empty) report, so the page can link it from the start
         log(f"checks     : {check_report.REPORT_NAME}"
-            + (f" against {shown} ({len(rows)} profiler row(s), tolerance loc {spec.loc_tolerance_pct:g}% / "
-               f"merged PRs {spec.pr_tolerance_pct:g}%)" if rows else " (no profiler output: validity, visibility "
-                                                                       "and PRs only)"))
-        if shutil.which("scc") is None and rows:
-            log("  note: scc is not installed, so LOC cannot be compared (reported as null, not a mismatch)")
+            + (f" against {shown} ({len(rows)} profiler / {len(rm_rows)} repo-metrics row(s), tolerance loc "
+               f"{spec.loc_tolerance_pct:g}% / merged PRs {spec.pr_tolerance_pct:g}%)" if rows or rm_rows
+               else " (no user input: all metrics, still computed for every repo)"))
+        if shutil.which("scc") is None:
+            log("  note: scc is not installed, so LOC cannot be measured (reported as null, not a mismatch)")
         return checks
     except Exception as exc:
         log(f"warning: {check_report.REPORT_NAME} disabled ({type(exc).__name__}: {redact.scrub(str(exc))[:300]})")
@@ -709,14 +725,15 @@ def _finish_checks(checks: check_report.CheckReport, dest_dir: Path, log) -> Non
         return
     log("")
     log(f"check report: {dest_dir / check_report.REPORT_NAME}")
-    if data["mismatch"]:
-        log(f"  MISMATCH ({len(data['mismatch'])}): {', '.join(data['mismatch'])}")
+    mismatch, not_migrated, not_in = check_report.lists(data)
+    if mismatch:
+        log(f"  MISMATCH ({len(mismatch)}): {', '.join(mismatch)}")
     else:
         log("  no mismatch")
-    if data["not_migrated"]:
-        log(f"  not migrated ({len(data['not_migrated'])}): {', '.join(data['not_migrated'])}")
-    if data["not_in_profiler"]:
-        log(f"  not in the profiler output ({len(data['not_in_profiler'])}): {', '.join(data['not_in_profiler'])}")
+    if not_migrated:
+        log(f"  not migrated ({len(not_migrated)}): {', '.join(not_migrated)}")
+    if not_in:
+        log(f"  not in the user's input ({len(not_in)}): {', '.join(not_in)}")
 
 
 def _github_client(spec: JobSpec, token: str, log) -> GitHubMigration:

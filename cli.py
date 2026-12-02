@@ -93,6 +93,10 @@ def main(argv=None) -> int:
     p.add_argument("--profiler", type=Path, default=None,
                    help="Codebase Profiler output (summary.csv, summary.xlsx or its .zip) to check every archive "
                         "against in check-report.json; with no targets, every repo in it is migrated")
+    p.add_argument("--repo-metrics", type=Path, default=None,
+                   help="lh2-tech/repo-metrics output (repo_metrics.csv, repo_metrics_detailed.csv or "
+                        "repo_metrics.jsonl) to compare against in check-report.json; may be combined with "
+                        "--profiler; with no targets, every repo in it is migrated")
     p.add_argument("--loc-tolerance", type=float, default=5.0,
                    help="check-report: migration LOC may be this %% below the profiler's loc (default 5)")
     p.add_argument("--pr-tolerance", type=float, default=5.0,
@@ -144,6 +148,7 @@ def main(argv=None) -> int:
         dc_job_id=args.dc_job_id,
         mirror=not args.no_mirror,
         profiler_path=str(args.profiler.expanduser().resolve()) if args.profiler else "",
+        repo_metrics_path=str(args.repo_metrics.expanduser().resolve()) if args.repo_metrics else "",
         loc_tolerance_pct=args.loc_tolerance,
         pr_tolerance_pct=args.pr_tolerance,
     )

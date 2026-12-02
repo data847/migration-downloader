@@ -361,6 +361,7 @@ paste a token in the form.
 ./.venv/bin/python cli.py gitlab google/guava --poll-interval 20
 ./.venv/bin/python cli.py github --file ../github_repos.txt --single-archive
 ./.venv/bin/python cli.py github --profiler summary.csv --loc-tolerance 5 --pr-tolerance 5   # profiled repos + check-report.json
+./.venv/bin/python cli.py github --repo-metrics repo_metrics_detailed.csv   # repo-metrics output instead of / besides the profiler
 ```
 
 Exit status: 0 all archives downloaded, 1 some failed, 2 bad invocation.
@@ -380,71 +381,138 @@ without a token or network. Long format, columns `repo,section,key,value`; a bla
 | `file` / `file_summary` | every entry in the downloaded archive outside `<repo>.git/objects/` with its size, plus the entry count and bytes of the objects |
 | `error` | anything that could not be collected; collection failures never fail the download |
 
+Squirrel reads this CSV, so its format is unchanged. The same source-side facts (counts, ref names, file summary,
+errors) are also merged, as sorted sets, into each repo's `source` section of `check-report.json` (below), which is
+now the single report for people and tools that can read JSON.
+
 Disable with `--no-for-check` (CLI) or `for_check=false` in the job spec. Counts are two snapshots because things change while
 an export runs; a checker should only fail when the archive holds fewer than the lower of the two.
 
-## `check-report.json` (checks against the Codebase Profiler)
+## `check-report.json` (the unified report, schema 2)
 
-Every run checks each archive right after it is downloaded and writes `check-report.json` beside `manifest.json`. It is
-rewritten after every repo (temp file + rename), so it is useful while the run is still going; the final pass sets
+One JSON per run, beside `manifest.json`, merging the for-check facts with the archive checks. It is rewritten after
+every repo (temp file + rename, under a lock), so it is useful while the run is going; the final pass sets
 `"complete": true`. Checking never fails or slows a download beyond the check itself: any error is recorded in the repo's
-entry.
+entry. (`<archive>.for-check.csv` is still written unchanged, for Squirrel.)
 
-Optionally give the **Codebase Profiler output** first: `summary.csv`, `summary.xlsx` (only when `openpyxl` is installed)
-or the profiler's run `.zip` (its `summary.csv` is read from the zip in memory). In the UI, upload it under *Codebase
-Profiler output* above the start button; on the CLI pass `--profiler PATH`. Then:
+**Part 2, `repos`, is always computed**, with or without user input: for every repo, ids, validity, visibility and all
+metrics. **Part 1, `check_these_repos`, exists only when user input was supplied** (profiler and/or repo-metrics
+output) and lists what to look at.
 
-- **Autoselect.** With no repos typed or ticked, every repo in the file is migrated: GitHub `org/repo`, GitLab
-  `org/subgroup/repo`, Bitbucket `workspace/repo` (GitHub `--scope org`: the org's bare repo names). The UI adds them to
-  the list, ticks them in *Browse & select*, and names the ones the source does not show. Typed targets still win.
-- **Matching.** Archive repos are matched to profiler rows exactly: lowercased, no `.git`, URL host or archive suffix,
-  first by full path, then `owner/repo`, then the bare repo name, each only when unique on both sides. A name shared
-  by two profiler rows (or two repos of the run) is left unmatched and listed, never guessed.
-- **Tolerances.** `--loc-tolerance` / `--pr-tolerance` (UI: two fields, default 5 %). The profiler value is a floor:
-  `diff_pct = (migration - profiler) / profiler * 100`; migration at or above the profiler is OK, lower by up to the
-  tolerance is OK, lower by more is a mismatch. A profiler value of 0 or blank is not comparable (`ok: null`, never a
-  mismatch).
+Optional user input (both may be given; with no repos typed or ticked, every repo in the input is migrated):
 
-Checks per repo:
+- **Codebase Profiler output** (`--profiler PATH`; UI upload above the start button): `summary.csv`, `summary.xlsx`
+  (needs `openpyxl`) or the profiler's run `.zip`. New profiler columns `repo_uid`, `source_key`, `platform`, `host` are
+  used when present; older files match by name.
+- **repo-metrics output** (`--repo-metrics PATH`; UI upload): from `lh2-tech/repo-metrics`, either the slim
+  `repo_metrics.csv` (headers `Repo`, `Logical LOC (excludes blanks & comments)`, `Non-Authored LOC (auto-gen +
+  vendored + deps)`, `Duplication Ratio (0.00-1.00)`, `Non-Merge Commit Count`, `Builds & Tests`; name matching only,
+  `Repo` is `owner/path`) or the detailed `repo_metrics_detailed.csv` / `repo_metrics.jsonl` (columns `repo`, `platform`,
+  `host`, `repo_uid`, `source_key`, `logical_loc`, `non_authored_loc`, `vendored_loc`, `duplication_ratio`,
+  `duplication_pct`, `non_merge_commits`, ...). The shape is detected from the header.
 
-| Check | How |
+The report records which *kinds* of input were given (`"user_input": {"supplied": ["profiler", "repo_metrics"]}`),
+never their file names or paths. The run folder keeps a copy as `profiler-<name>` / `repo-metrics-<name>` for resume.
+
+**Matching** (per input): `repo_uid` (only if unique on both sides), then `source_key` (unique on both sides), then
+the exact name tiers (full path, `owner/repo`, bare name, each unique on both sides; flagged `matched_by: "name"`, low
+confidence). A name or id shared by two rows or two repos is left unmatched and listed in `ambiguous_match`, never
+guessed. A repo_uid shared by two repos of the run (same code in two orgs, a mirror, a fork) never matches on its own;
+both are listed in `same_code_other_source`.
+
+**Ids** (`repo_id.py`, spec v1, shared with the profiler, repo-metrics and Squirrel): `repo_uid` hashes the root commits
+of the *declared default branch* (the archive's record, else the source snapshot, else HEAD; never the measured branch);
+`source_key` hashes the host and path (GitHub `owner/repo`, GitLab full namespace, Bitbucket `workspace/slug`; the host
+is the run's `--api-base`, no token ever). Both are computed from the archive's git data before any redaction. A
+GitLab `project.bundle` is unbundled into a temp bare repo that is deleted again. `uid_basis` says `roots`, `shallow`,
+`empty` or `non-git` (then `repo_uid` is null).
+
+**Tolerances.** `--loc-tolerance` / `--pr-tolerance` (UI: two fields, default 5 %). Every input value is a floor:
+`diff_pct = (migration - input) / input * 100`; at or above the input is OK, lower by up to the tolerance is OK, lower
+by more is a mismatch; an input of 0 or blank is not comparable (`ok: null`, never a mismatch). Mismatch-capable:
+profiler `loc` and `merged_prs` (`local_merges` when blank); repo-metrics `logical_loc`, `non_authored_loc`,
+`non_merge_commits` (LOC tolerance). Informational only (`ok` is not a mismatch): profiler `commits`
+(vs `total_commits`) and repo-metrics `duplication_ratio` (the engines can differ).
+
+Keys in `repos`: the `repo_uid`; when it is null the `source_key`; else `n-` + the first 16 hex of sha256(name). When
+two repos share a uid the later one (by name) is keyed by its `source_key`, so both stay separate. Keys can therefore
+change mid-run until `complete`.
+
+Metrics per repo (all computed whatever the input; LOC and duplication measure the measured branch, which is the
+profiler row's `measured_branch`, else the declared default branch, else HEAD; checked out into a temp folder with no
+hooks and no LFS smudge, deleted afterwards):
+
+| Field | How |
 |---|---|
-| `valid` | the archive opens and holds git data (`repositories/<owner>/<repo>.git`, GitLab `project.bundle`, Bitbucket `<repo>.git`) from which `git` reads a commit on the branch; otherwise `false` with `valid_reason` |
-| `visibility` | the archive's repository record (GitHub `private` / `visibility`, GitLab `tree/project.json` `visibility_level` 0/10/20, Bitbucket `is_private`), else `extras/<repo>/repo-metadata.json`, else the for-check source snapshot; `null` with a reason when none says |
-| `prs` | `in_archive`: PR records in the PR files only (`pull_requests_*.json`, `tree/project/merge_requests.ndjson`, Bitbucket `extras/<repo>/pullrequests.json` when the archive has none), never activity, event or review files; `merged`: `merged_at` set or state merged; `with_metadata`: records carrying their number/id and title; `source_total` from for-check's `counts_after` (else `counts_before`); `count_match`: `in_archive == source_total` (informational) |
-| `loc` | the profiler row's `measured_branch` (else `default_branch`, else the repo's HEAD) is checked out from the archive into a temp folder (no hooks, the archive's git config ignored, no LFS smudge), measured with `scc --format json` summing `Code` exactly as the profiler does, then deleted. Without `scc` on the machine LOC is `null` ("scc not installed"); the Docker image ships the profiler's scc version |
-| `merged_prs` | merged PRs in the archive vs profiler `merged_prs`; when that is blank, vs `local_merges` (merge commits, said in `profiler_field` and `notes`) |
+| `valid` | the archive opens and holds git data (`repositories/<owner>/<repo>.git`, GitLab `project.bundle`, Bitbucket `<repo>.git`) from which `git` reads a commit; otherwise `false` with `valid_reason` |
+| `visibility` | the archive's repository record, else `extras/<repo>/repo-metadata.json`, else the for-check snapshot; `null` with a reason when none says |
+| `metrics.loc` | `scc --format json` (pinned `SCC_VERSION=3.7.0`, same as the profiler), every kind (code, comment, blank, lines, complexity, files; bytes in the total) summed per language and overall. `null` with a reason when `scc` is not installed |
+| `vendored_loc`, `non_authored_loc` | as repo-metrics: total code minus code excluding `vendor,node_modules,dist,build,generated,migrations`; total code minus code with `--no-gen --no-min-gen` and the same dirs excluded |
+| `metrics.commits` | `total`, `merge` (`git rev-list --merges --count`), `non_merge` (`--no-merges`, commits whose subject has the word "revert" dropped, like repo-metrics) |
+| `metrics.prs` | PR records in the PR files only (`pull_requests_*.json`, `tree/project/merge_requests.ndjson`, Bitbucket `extras/<repo>/pullrequests.json` when the archive has none), never activity, event or review files. `in_archive`, `merged`, `with_metadata`, sorted `numbers` / `merged_numbers` / `missing_metadata_numbers`, `source_total` (for-check `counts_after`, else `counts_before`), `count_match` (informational), `files` |
+| `metrics.duplication` | `jscpd` when on PATH (union of clone line ranges / scanned lines), else a built-in line-window detector (5 normalised lines, 50 tokens); `method` says which and the two are not interchangeable. `ratio` is null with a `reason` when neither can run |
+| `source` | what for-check recorded: `counts_before` / `counts_after`, `refs` (sorted `branches_*`, `tags_*`, `pr_heads` numbers), `files_summary` (archive-level object and file counts and bytes), `errors` |
 
-A repo is listed in `mismatch` when it is invalid, or its LOC or merged-PR check is a mismatch (`mismatch_reasons` says
-which). The file starts with the lists:
+Example (abridged):
 
 ```json
 {
-  "mismatch": ["acme/gadgets"],
-  "not_migrated": ["acme/broken"],
-  "not_in_profiler": ["acme/extra-tool"],
-  "generated_at": "2026-11-24T10:12:03+00:00", "run": "github-20261124T100000Z", "complete": true,
-  "provider": "github", "profiler_file": "profiler-summary.csv", "tolerances": {"loc_pct": 5.0, "pr_pct": 5.0},
+  "schema_version": 2, "run": "github-20261124T100000Z", "provider": "github",
+  "generated_at": "2026-11-24T10:12:03+00:00", "complete": true,
+  "tolerances": {"loc_pct": 5.0, "pr_pct": 5.0},
+  "user_input": {"supplied": ["profiler", "repo_metrics"]},
+  "check_these_repos": {
+    "mismatch": [{"repo": "acme/gadgets", "repo_uid": "r1-3f2c...", "reasons": ["loc 7.2% below profiler (9280 vs 10000)"]}],
+    "not_migrated": ["acme/broken"], "not_in_user_input": ["acme/extra-tool"], "ambiguous_match": [],
+    "same_code_other_source": [{"repo_uid": "r1-9a1b...", "repos": ["org-a/tool", "org-b/tool"]}],
+    "match_basis_counts": {"uid": 2, "source_key": 0, "name": 1}
+  },
   "failed_downloads": [{"repo": "acme/broken", "error": "HTTP 404 POST /orgs/acme/migrations"}],
-  "repos": [{"repo": "acme/gadgets", "archive": "acme-gadgets-42.tar.gz", "profiler_repo": "acme/gadgets",
-             "profiler_match": "path", "valid": true, "valid_reason": "", "visibility": "private",
-             "visibility_source": "archive",
-             "prs": {"source_total": 12, "in_archive": 12, "merged": 9, "with_metadata": 12, "count_match": true,
-                     "files": ["pull_requests_000001.json"]},
-             "loc": {"migration": 9280, "profiler": 10000, "diff_pct": -7.2, "ok": false, "branch": "main",
-                     "commit": "3f2c…", "reason": ""},
-             "merged_prs": {"migration": 9, "profiler": 9, "profiler_field": "merged_prs", "diff_pct": 0.0,
-                            "ok": true, "reason": ""},
-             "mismatch_reasons": ["loc 7.2% below profiler (9280 vs 10000)"], "notes": [], "errors": []}]
+  "repos": {
+    "r1-3f2c...": {
+      "name": "acme/gadgets", "archive": "acme-gadgets-42.tar.gz",
+      "ids": {"repo_uid": "r1-3f2c...", "source_key": "s1-77d0...", "id_version": "1", "uid_basis": "roots",
+              "uid_branch": "main", "root_count": 1},
+      "valid": true, "valid_reason": "", "visibility": "private", "visibility_source": "archive",
+      "metrics": {
+        "loc": {"scc_version": "3.7.0", "branch": "main", "commit": "3f2c...",
+                "total": {"code": 9280, "comment": 800, "blank": 1200, "lines": 11280, "complexity": 400,
+                          "files": 90, "bytes": 380000},
+                "by_language": {"Python": {"code": 9280, "comment": 800, "blank": 1200, "lines": 11280,
+                                           "complexity": 400, "files": 90}}},
+        "vendored_loc": 0, "non_authored_loc": 120,
+        "commits": {"total": 310, "non_merge": 270, "merge": 40},
+        "prs": {"in_archive": 12, "merged": 9, "with_metadata": 12, "numbers": [1, 2, 3], "merged_numbers": [1, 3],
+                "missing_metadata_numbers": [], "source_total": 12, "count_match": true,
+                "files": ["pull_requests_000001.json"]},
+        "duplication": {"ratio": 0.04, "pct": 4.0, "method": "builtin-line-window: ..."}},
+      "source": {"counts_before": {}, "counts_after": {"prs": 12},
+                 "refs": {"branches_before": ["main"], "branches_after": ["main"], "tags_before": [],
+                          "tags_after": [], "pr_heads": [1, 2, 3]},
+                 "files_summary": {"files_count": 6, "files_bytes": 51000, "objects_count": 900, "objects_bytes": 380000},
+                 "errors": []},
+      "vs_user_input": {
+        "profiler": {"matched_by": "uid", "input_repo": "acme/gadgets",
+                     "loc": {"migration": 9280, "input": 10000, "diff_pct": -7.2, "ok": false, "reason": ""},
+                     "merged_prs": {"migration": 9, "input": 9, "diff_pct": 0.0, "ok": true, "reason": "",
+                                    "input_field": "merged_prs"},
+                     "commits": {"migration": 310, "input": 310, "diff_pct": 0.0, "ok": true, "reason": "..."}},
+        "repo_metrics": {"matched_by": "name", "input_repo": "acme/gadgets", "logical_loc": {"...": "..."},
+                         "non_authored_loc": {"...": "..."}, "non_merge_commits": {"...": "..."},
+                         "duplication_ratio": {"migration": 0.04, "input": 0.05, "diff": -0.01, "ok": null,
+                                               "reason": "informational: ..."}}},
+      "mismatch_reasons": ["loc 7.2% below profiler (9280 vs 10000)"], "notes": [], "errors": [],
+      "checked_at": "2026-11-24T10:11:58+00:00"}
+  }
 }
 ```
 
-`not_migrated` lists profiler repos with no archive (a failed download, or never reached); while the run is going only
-the failures are listed. `not_in_profiler` lists archives with no profiler row. Without a profiler file the report still
-gives validity, visibility and PRs, and `mismatch` holds the invalid archives. The run keeps a copy of the profiler file
-as `profiler-<name>` beside the report; a resume reuses it and the tolerances. The UI shows the mismatch list as a red
-banner at the top of the run with a link to download the report (`/api/check-report/<run>`); it is also in
-`run-files.zip`.
+`not_migrated` lists input repos with no archive (a failed download, or never reached); while the run is going only the
+failures are listed. `not_in_user_input` lists archives matched by no supplied input. `mismatch_reasons` is also set
+without user input: an invalid archive is a mismatch. `failed_downloads` is a top-level extra for repos whose archive
+never arrived. The UI shows the mismatches as a red banner with a link to download the report
+(`/api/check-report/<run>`); it is also in `run-files.zip`.
+
 ## Extras: what the archives leave out
 
 `--extras` runs read-only collectors after the export flow and writes them
