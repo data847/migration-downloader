@@ -77,6 +77,7 @@ def _public_spec(spec: JobSpec) -> dict:
         "dc_job_id": spec.dc_job_id,
         "for_check": spec.for_check,
         "profiler_path": spec.profiler_path,
+        "repo_metrics_path": spec.repo_metrics_path,
         "loc_tolerance_pct": spec.loc_tolerance_pct,
         "pr_tolerance_pct": spec.pr_tolerance_pct,
         "upload_method": spec.upload_method,
@@ -323,17 +324,17 @@ def _already_on_disk(job: dict, manifest: dict, known: dict) -> set:
     return settled
 
 
-def _resume_profiler(s: dict, run: str) -> str:
+def _resume_profiler(s: dict, run: str, key: str = "profiler_path", prefix: str = "profiler-") -> str:
     """The profiler file the run checked against. The stored spec is scrubbed (home dir -> ~), so expand it; if the
     file is gone, the run folder keeps its own copy (profiler-<name>)."""
-    raw = str(s.get("profiler_path") or "")
+    raw = str(s.get(key) or "")
     if not raw:
         return ""
     path = Path(os.path.expanduser(raw))
     if path.is_file():
         return str(path)
     if run and not run.startswith("."):
-        copies = sorted(outputs_for(COMPONENT, run).glob("profiler-*"))
+        copies = sorted(outputs_for(COMPONENT, run).glob(prefix + "*"))
         if copies:
             return str(copies[0])
     return str(path)      # validate() then says the file is missing
@@ -366,6 +367,8 @@ def spec_for_resume(job: dict, token: str = "") -> JobSpec:
         description=s.get("description", ""),
         for_check=s.get("for_check", True),
         profiler_path=_resume_profiler(s, plan["run_name"] or s["run_name"]),
+        repo_metrics_path=_resume_profiler(s, plan["run_name"] or s["run_name"], "repo_metrics_path",
+                                           "repo-metrics-"),
         loc_tolerance_pct=s.get("loc_tolerance_pct", 5.0),
         pr_tolerance_pct=s.get("pr_tolerance_pct", 5.0),
         upload_method=s.get("upload_method", ""),

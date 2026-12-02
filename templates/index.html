@@ -300,6 +300,13 @@
         <input type="checkbox" id="verify_checksum" checked> Compute SHA-256 of each archive</label>
     </details>
 
+    <fieldset id="repo-metrics-box">
+      <label for="repo-metrics">repo-metrics output (repo_metrics.csv / repo_metrics_detailed.csv / repo_metrics.jsonl) · optional</label>
+      <input type="file" id="repo-metrics" accept=".csv,.jsonl,.json">
+      <div class="inline-act"><button class="ghost" type="button" id="repo-metrics-clear" hidden>Remove repo-metrics output</button></div>
+      <div class="hint" id="repo-metrics-hint">Its repos are selected for you (unless typed or ticked), and each archive is compared with its logical LOC, non-authored LOC and non-merge commits in <code>check-report.json</code>. Can be combined with the profiler output below.</div>
+    </fieldset>
+
     <fieldset id="profiler-box">
       <label for="profiler">Codebase Profiler output (summary.csv / .xlsx / .zip) · optional</label>
       <input type="file" id="profiler" accept=".csv,.xlsx,.zip">
@@ -610,6 +617,54 @@ $('profiler-clear').onclick = () => {
   profilerHint();
 };
 
+/* repo-metrics output: same idea as the profiler's, its own upload */
+let repoMetrics = null;              // {upload, filename, rows, targets}
+let rmAdded = [];
+const rmTargets = () => repoMetrics
+  ? (repoMetrics.targets[provider.startsWith('bitbucket') ? 'bitbucket' : provider] || []) : [];
+function rmHint(){
+  if(!repoMetrics) return;
+  const t = rmTargets();
+  $('repo-metrics-hint').innerHTML = `<b>${esc(repoMetrics.filename)}</b>: ${plural(repoMetrics.rows, 'row')}, ${plural(t.length, 'repo')} selected for ${esc(provider)}.`;
+}
+function applyRepoMetrics(){
+  const t = rmTargets();
+  const gone = new Set(rmAdded.map(x => x.toLowerCase()));
+  const existing = $('targets').value.split('\n').map(x => x.trim()).filter(x => x && !gone.has(x.toLowerCase()));
+  const have = new Set(existing.map(x => x.toLowerCase()));
+  rmAdded = t.filter(x => !have.has(x.toLowerCase()));
+  $('targets').value = existing.concat(rmAdded).join('\n') + (existing.length || rmAdded.length ? '\n' : '');
+  t.forEach(x => pickerSel.add(x));
+  rmHint();
+}
+$('repo-metrics').onchange = async () => {
+  const f = $('repo-metrics').files[0];
+  if(!f) return;
+  $('repo-metrics-hint').textContent = `reading ${f.name}…`;
+  let res, d;
+  try {
+    res = await fetch('/api/repo-metrics', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({filename: f.name, data: await fileB64(f)})});
+    d = await res.json();
+  } catch(e){ d = {error: String(e)}; res = {ok: false}; }
+  if(!res.ok){
+    repoMetrics = null; $('repo-metrics').value = ''; $('repo-metrics-clear').hidden = true;
+    $('repo-metrics-hint').innerHTML = `<span style="color:var(--bad)">${esc(d.error || 'upload failed')}</span>`;
+    return;
+  }
+  repoMetrics = d;
+  $('repo-metrics-clear').hidden = false;
+  applyRepoMetrics();
+};
+$('repo-metrics-clear').onclick = () => {
+  const gone = new Set(rmAdded.map(x => x.toLowerCase()));
+  $('targets').value = $('targets').value.split('\n').filter(x => !gone.has(x.trim().toLowerCase())).join('\n');
+  rmTargets().forEach(x => pickerSel.delete(x));
+  repoMetrics = null; rmAdded = [];
+  $('repo-metrics').value = ''; $('repo-metrics-clear').hidden = true;
+  $('repo-metrics-hint').textContent = 'Its repos are selected for you, and each archive is compared with it in check-report.json.';
+};
+
 /* the check-report banner, at the top of the run: mismatches in red, with the report to download */
 function renderCheck(check){
   const b = $('check-banner');
@@ -623,7 +678,7 @@ function renderCheck(check){
   if(!check.complete) sub.push('updated after every repo');
   if(nm.length) sub.push(`not migrated (${nm.length}): ${nm.slice(0, 8).join(', ')}${nm.length > 8 ? ' …' : ''}`);
   if(np.length) sub.push(`not in the profiler output (${np.length}): ${np.slice(0, 8).join(', ')}${np.length > 8 ? ' …' : ''}`);
-  if(!check.profiler_file) sub.push('no profiler output: validity, visibility and PR checks only');
+  if(!check.has_input) sub.push('no profiler / repo-metrics output: all metrics, no comparison');
   $('check-sub').textContent = sub.join(' · ');
   $('check-dl').href = `/api/check-report/${encodeURIComponent(check.run)}`;
   const reasons = Object.entries(check.reasons || {});
@@ -833,6 +888,7 @@ $('form').onsubmit = async (ev) => {
     lock_repositories: $('lock_repositories').checked,
     single_archive: $('single_archive').checked,    verify_checksum: $('verify_checksum').checked,
     profiler_upload: profiler ? profiler.upload : '',
+    repo_metrics_upload: repoMetrics ? repoMetrics.upload : '',
     loc_tolerance: $('loc_tol').value, pr_tolerance: $('pr_tol').value };
   $('go').disabled = true; $('banner').hidden = true; $('check-banner').hidden = true;
   $('log').textContent = ''; $('results-card').hidden = true; $('extras-card').hidden = true; since = 0;

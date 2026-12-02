@@ -121,9 +121,26 @@ def write_profiler(path: Path, rows: list) -> Path:
     return path
 
 
-def report(tmp, provider="github", rows=(), loc=None, **kw):
-    return cr.CheckReport(tmp, provider, rows=list(rows), profiler_file="summary.csv" if rows else "",
-                          loc_fn=loc or (lambda tree: count_lines(tree)), **kw)
+def report(tmp, provider="github", rows=(), scc=None, **kw):
+    kw.setdefault("dup_fn", lambda tree: {"ratio": 0.0, "pct": 0.0, "method": "test"})
+    kw.setdefault("profiler_file", "summary.csv" if rows else "")
+    return cr.CheckReport(tmp, provider, rows=list(rows), scc_fn=scc or fake_scc, **kw)
+
+
+def fake_scc(tree: Path, args=()):
+    """A stand-in for scc --format json: Python rows counting every non-blank line; honours --exclude-dir and
+    --no-gen like the real flags."""
+    skip = set(args[args.index("--exclude-dir") + 1].split(",")) if "--exclude-dir" in args else set()
+    files = [p for p in tree.rglob("*") if p.is_file() and not (set(p.relative_to(tree).parts[:-1]) & skip)
+             and not ("--no-gen" in args and "generated" in p.name)]
+    code = sum(1 for p in files for line in p.read_text().splitlines() if line.strip())
+    lines = sum(len(p.read_text().splitlines()) for p in files)
+    return [{"Name": "Python", "Bytes": sum(p.stat().st_size for p in files), "Lines": lines, "Code": code,
+             "Comment": 0, "Blank": lines - code, "Complexity": 1, "Count": len(files)}] if files else []
+
+
+def repos_by_name(data):
+    return {e["name"]: e for e in data["repos"].values()}
 
 
 def count_lines(tree: Path) -> int:
@@ -200,8 +217,8 @@ def test_concurrent_checks_all_land_in_the_report(tmp_path):
     for t in threads:
         t.join()
     data = json.loads((tmp_path / cr.REPORT_NAME).read_text())
-    assert sorted(e["repo"] for e in data["repos"]) == [f"acme/r{i}" for i in range(6)]
-    assert all(e["valid"] for e in data["repos"])
+    assert sorted(repos_by_name(data)) == [f"acme/r{i}" for i in range(6)]
+    assert all(e["valid"] for e in data["repos"].values())
 
 
 def test_profiler_without_repo_column_or_wrong_type_is_refused(tmp_path):
@@ -331,17 +348,21 @@ def test_github_single_archive_reports_each_repo(tmp_path):
     rep = report(tmp_path, rows=rows, expected=["acme/widgets", "acme/gadgets"])
     fc_info = {"repos": [{"label": "acme/widgets", "after": {"counts": {"prs": 3}}},
                          {"label": "acme/gadgets", "after": {"counts": {"prs": 2}}}]}
-    entries = {e["repo"]: e for e in rep.check_archive(archive, ["acme/widgets", "acme/gadgets"], fc_info)}
+    entries = {e["name"]: e for e in rep.check_archive(archive, ["acme/widgets", "acme/gadgets"], fc_info)}
     w, g = entries["acme/widgets"], entries["acme/gadgets"]
     assert w["valid"] is True and w["visibility"] == "private" and w["visibility_source"] == "archive"
-    assert w["prs"] == {"source_total": 3, "in_archive": 3, "merged": 1, "with_metadata": 3, "count_match": True,
-                        "files": ["pull_requests_000001.json"]}
-    assert w["loc"]["migration"] == 3 and w["loc"]["ok"] is True and w["loc"]["branch"] == "main"
-    assert w["merged_prs"]["ok"] is True and w["mismatch_reasons"] == []
-    assert g["visibility"] == "public" and g["prs"]["in_archive"] == 1 and g["prs"]["count_match"] is False
-    assert g["loc"]["ok"] is False and g["mismatch_reasons"] == ["loc 99.0% below profiler (1 vs 100)"]
+    assert w["metrics"]["prs"] == {"source_total": 3, "in_archive": 3, "merged": 1, "with_metadata": 3,
+                                   "count_match": True, "files": ["pull_requests_000001.json"],
+                                   "numbers": [1, 2, 3], "merged_numbers": [1], "missing_metadata_numbers": []}
+    assert w["metrics"]["loc"]["total"]["code"] == 3 and w["metrics"]["loc"]["branch"] == "main"
+    assert w["vs_user_input"]["profiler"]["loc"]["ok"] is True and w["mismatch_reasons"] == []
+    assert w["vs_user_input"]["profiler"]["matched_by"] == "name"
+    assert g["visibility"] == "public" and g["metrics"]["prs"]["in_archive"] == 1
+    assert g["metrics"]["prs"]["count_match"] is False
+    assert g["vs_user_input"]["profiler"]["loc"]["ok"] is False
+    assert g["mismatch_reasons"] == ["loc 99.0% below profiler (1 vs 100)"]
     data = json.loads((tmp_path / cr.REPORT_NAME).read_text())
-    assert list(data)[0] == "mismatch" and data["mismatch"] == ["acme/gadgets"]
+    assert data["schema_version"] == 2 and data["check_these_repos"]["mismatch"][0]["repo"] == "acme/gadgets"
     assert not list(tmp_path.glob(".check-*")) and not (tmp_path / (cr.REPORT_NAME + ".part")).exists()
 
 
@@ -349,14 +370,15 @@ def test_loc_is_measured_on_the_profilers_measured_branch(tmp_path):
     archive = github_archive(tmp_path, {"acme/widgets": {"files": {"a.py": "1\n"}, "dev": {"b.py": "1\n2\n3\n4\n"}}})
     rows = [{"org": "acme", "repo": "widgets", "loc": "5", "measured_branch": "dev", "default_branch": "main"}]
     e = report(tmp_path, rows=rows).check_archive(archive, ["acme/widgets"])[0]
-    assert e["loc"]["branch"] == "dev" and e["loc"]["migration"] == 5 and e["loc"]["ok"] is True
+    assert e["metrics"]["loc"]["branch"] == "dev" and e["metrics"]["loc"]["total"]["code"] == 5
+    assert e["vs_user_input"]["profiler"]["loc"]["ok"] is True
 
 
 def test_missing_branch_falls_back_and_says_so(tmp_path):
     archive = github_archive(tmp_path, {"acme/widgets": {"files": {"a.py": "1\n"}}})
     rows = [{"org": "acme", "repo": "widgets", "loc": "1", "measured_branch": "gone", "default_branch": "--evil"}]
     e = report(tmp_path, rows=rows).check_archive(archive, ["acme/widgets"])[0]
-    assert e["valid"] is True and e["loc"]["branch"] == "main"
+    assert e["valid"] is True and e["metrics"]["loc"]["branch"] == "main"
     assert any("'gone' is not in the archive" in n for n in e["notes"])
 
 
@@ -369,11 +391,15 @@ def test_gitlab_export_counts_merge_requests_and_reads_visibility_level(tmp_path
     rows = [{"org": "grp", "subgroup": "sub", "repo": "proj", "loc": "1", "merged_prs": "", "local_merges": "2"}]
     e = report(tmp_path, "gitlab", rows=rows).check_archive(archive, ["grp/sub/proj"])[0]
     assert e["valid"] is True and e["visibility"] == "internal"
-    assert e["prs"]["in_archive"] == 4 and e["prs"]["merged"] == 2 and e["prs"]["with_metadata"] == 3
-    assert e["prs"]["files"] == ["tree/project/merge_requests.ndjson"]
-    assert e["merged_prs"]["profiler_field"] == "local_merges" and e["merged_prs"]["ok"] is True
+    prs = e["metrics"]["prs"]
+    assert prs["in_archive"] == 4 and prs["merged"] == 2 and prs["with_metadata"] == 3
+    assert prs["numbers"] == [1, 2, 3, 4] and prs["merged_numbers"] == [1, 3] and prs["missing_metadata_numbers"] == [4]
+    assert prs["files"] == ["tree/project/merge_requests.ndjson"]
+    vs = e["vs_user_input"]["profiler"]
+    assert vs["merged_prs"]["input_field"] == "local_merges" and vs["merged_prs"]["ok"] is True
     assert any("local_merges" in n for n in e["notes"])
-    assert e["profiler_repo"] == "grp/sub/proj" and e["loc"]["migration"] == 1
+    assert vs["input_repo"] == "grp/sub/proj" and e["metrics"]["loc"]["total"]["code"] == 1
+    assert e["metrics"]["commits"] == {"total": 1, "non_merge": 1, "merge": 0}
 
 
 @pytest.mark.parametrize("level, expected", [(0, "private"), (10, "internal"), (20, "public")])
@@ -395,8 +421,10 @@ def test_bitbucket_mirror_ignores_the_activity_feed(tmp_path):
     e = report(tmp_path, "bitbucket", rows=rows).check_archive(archive, ["ws/repo"],
                                                               {"repos": [{"label": "ws/repo",
                                                                           "before": {"counts": {"prs": 5}}}]})[0]
-    assert e["prs"]["in_archive"] == 5 and e["prs"]["merged"] == 2 and e["prs"]["count_match"] is True
-    assert e["visibility"] == "public" and e["valid"] is True and e["merged_prs"]["ok"] is True
+    assert e["metrics"]["prs"]["in_archive"] == 5 and e["metrics"]["prs"]["merged"] == 2
+    assert e["metrics"]["prs"]["count_match"] is True
+    assert e["visibility"] == "public" and e["valid"] is True
+    assert e["vs_user_input"]["profiler"]["merged_prs"]["ok"] is True
 
 
 def test_bitbucket_extras_fill_visibility_and_prs_in_the_final_pass(tmp_path):
@@ -406,16 +434,17 @@ def test_bitbucket_extras_fill_visibility_and_prs_in_the_final_pass(tmp_path):
         tar.add(gitdir, arcname="repo.git")                  # metadata failed: git only
     rep = report(tmp_path, "bitbucket")
     e = rep.check_archive(archive, ["ws/repo"])[0]
-    assert e["visibility"] is None and e["prs"]["in_archive"] == 0
+    assert e["visibility"] is None and e["metrics"]["prs"]["in_archive"] == 0
     extras = tmp_path / "extras" / "ws-repo"
     extras.mkdir(parents=True)
     (extras / "repo-metadata.json").write_text(json.dumps({"is_private": True}))
     (extras / "pullrequests.json").write_text(json.dumps([{"id": 1, "title": "a", "state": "MERGED"}]))
     (extras / "pullrequest_activity.json").write_text(json.dumps([{"x": 1}] * 9))
     data = rep.finish(tmp_path / "extras")
-    e = data["repos"][0]
+    e = repos_by_name(data)["ws/repo"]
     assert e["visibility"] == "private" and e["visibility_source"] == "extras repo-metadata.json"
-    assert e["prs"]["in_archive"] == 1 and e["prs"]["merged"] == 1 and data["complete"] is True
+    assert e["metrics"]["prs"]["in_archive"] == 1 and e["metrics"]["prs"]["merged"] == 1
+    assert data["complete"] is True
 
 
 def test_visibility_falls_back_to_the_source_snapshot(tmp_path):
@@ -437,10 +466,10 @@ def test_invalid_archives_say_why(tmp_path):
     assert e["mismatch_reasons"][0].startswith("invalid:")
     no_git = github_archive(tmp_path, {"acme/meta": {"files": None, "prs": [{"merged_at": None}]}}, name="m.tar.gz")
     e = rep.check_archive(no_git, ["acme/meta"])[0]
-    assert e["valid"] is False and "no git data" in e["valid_reason"] and e["prs"]["in_archive"] == 1
+    assert e["valid"] is False and "no git data" in e["valid_reason"] and e["metrics"]["prs"]["in_archive"] == 1
     data = json.loads((tmp_path / cr.REPORT_NAME).read_text())
-    assert data["mismatch"] == ["acme/junk", "acme/meta"]            # invalid -> mismatch, even with no profiler
-    assert data["not_in_profiler"] == []
+    assert "check_these_repos" not in data                          # no user input
+    assert cr.lists(data)[0] == ["acme/junk", "acme/meta"]           # invalid -> mismatch, even with no profiler
 
 
 def test_the_archives_git_config_and_hooks_never_run(tmp_path):
@@ -456,17 +485,19 @@ def test_the_archives_git_config_and_hooks_never_run(tmp_path):
     with tarfile.open(archive, "w:gz") as tar:
         tar.add(gitdir, arcname="repositories/acme/widgets.git")
     e = report(tmp_path, rows=[{"org": "acme", "repo": "widgets", "loc": "1"}]).check_archive(archive, ["acme/widgets"])[0]
-    assert e["valid"] is True and e["loc"]["migration"] == 2
+    assert e["valid"] is True and e["metrics"]["loc"]["total"]["code"] == 2
     assert not marker.exists()
 
 
 def test_scc_missing_is_null_not_a_mismatch(tmp_path, monkeypatch):
-    monkeypatch.setattr(cr.shutil, "which", lambda name: None)
+    monkeypatch.setattr(cr.report_metrics.shutil, "which", lambda name: None)
     archive = github_archive(tmp_path, {"acme/widgets": {"files": {"a.py": "1\n"}}})
     rep = cr.CheckReport(tmp_path, "github", rows=[{"org": "acme", "repo": "widgets", "loc": "1000"}])
     e = rep.check_archive(archive, ["acme/widgets"])[0]
-    assert e["loc"]["migration"] is None and e["loc"]["ok"] is None and e["loc"]["reason"] == "scc not installed"
+    assert e["metrics"]["loc"]["total"] is None and e["metrics"]["loc"]["reason"] == "scc not installed"
+    assert e["vs_user_input"]["profiler"]["loc"]["ok"] is None
     assert e["mismatch_reasons"] == []
+    assert e["metrics"]["duplication"]["method"]           # duplication does not need scc
 
 
 def test_report_shape_lists_first_and_final_pass(tmp_path):
@@ -478,16 +509,20 @@ def test_report_shape_lists_first_and_final_pass(tmp_path):
     rep.check_archive(archive, ["acme/widgets"])
     rep.record_failure(["acme/broken"], "HTTP 404 GET /repos/acme/broken")
     mid = json.loads((tmp_path / cr.REPORT_NAME).read_text())
-    assert list(mid)[:3] == ["mismatch", "not_migrated", "not_in_profiler"]
-    assert mid["complete"] is False and mid["not_migrated"] == ["acme/broken"]     # pending ones are not listed yet
+    assert list(mid)[:6] == ["schema_version", "run", "provider", "generated_at", "complete", "tolerances"]
+    assert mid["complete"] is False and mid["check_these_repos"]["not_migrated"] == ["acme/broken"]
     data = rep.finish()
-    assert data["mismatch"] == ["acme/widgets"] and data["complete"] is True
-    assert sorted(data["not_migrated"]) == ["acme/broken", "acme/never"]
-    assert data["tolerances"] == {"loc_pct": 5.0, "pr_pct": 5.0} and data["profiler_file"] == "summary.csv"
-    e = data["repos"][0]
-    assert e["merged_prs"] == {"migration": 1, "profiler": 10, "profiler_field": "merged_prs", "diff_pct": -90.0,
-                               "ok": False, "reason": ""}
+    ctr = data["check_these_repos"]
+    assert [m["repo"] for m in ctr["mismatch"]] == ["acme/widgets"] and data["complete"] is True
+    assert ctr["mismatch"][0]["repo_uid"].startswith("r1-")
+    assert sorted(ctr["not_migrated"]) == ["acme/broken", "acme/never"]
+    assert data["tolerances"] == {"loc_pct": 5.0, "pr_pct": 5.0} and data["user_input"] == {"supplied": ["profiler"]}
+    assert ctr["match_basis_counts"] == {"uid": 0, "source_key": 0, "name": 1}
+    e = repos_by_name(data)["acme/widgets"]
+    assert e["vs_user_input"]["profiler"]["merged_prs"] == {
+        "migration": 1, "input": 10, "diff_pct": -90.0, "ok": False, "reason": "", "input_field": "merged_prs"}
     assert e["mismatch_reasons"] == ["merged PRs 90.0% below profiler merged_prs (1 vs 10)"]
+    assert "summary.csv" not in json.dumps(data)                    # kinds only, never a file name
     summary = cr.summary(tmp_path / cr.REPORT_NAME)
     assert summary["mismatch"] == ["acme/widgets"] and summary["reasons"]["acme/widgets"]
 
@@ -496,9 +531,8 @@ def test_archive_repo_not_in_profiler_is_listed(tmp_path):
     archive = github_archive(tmp_path, {"acme/widgets": {"files": {"a.py": "1\n"}}})
     rep = report(tmp_path, rows=[{"org": "acme", "repo": "other", "loc": "1"}])
     rep.check_archive(archive, ["acme/widgets"])
-    data = rep.finish()
-    assert data["not_in_profiler"] == ["acme/widgets"] and data["not_migrated"] == ["acme/other"]
-    assert data["repos"][0]["profiler_match_reason"] == "no profiler row with this name"
+    ctr = rep.finish()["check_these_repos"]
+    assert ctr["not_in_user_input"] == ["acme/widgets"] and ctr["not_migrated"] == ["acme/other"]
 
 
 def test_a_check_exception_is_recorded_not_raised(tmp_path, monkeypatch):
@@ -562,7 +596,8 @@ def _wire(monkeypatch, tmp_path):
     monkeypatch.setattr(runner, "ensure_outputs", lambda comp, label: out)
     monkeypatch.setattr(fc, "github_counts", lambda o, r, **k: {"prs": 1, "visibility": "private", "_errors": []})
     monkeypatch.setattr(fc, "ls_remote_refs", lambda *a, **k: {})
-    monkeypatch.setattr(cr, "scc_loc", count_lines)
+    monkeypatch.setattr(cr.report_metrics, "scc_json", fake_scc)
+    monkeypatch.setattr(cr.report_metrics, "duplication", lambda tree: {"ratio": 0.0, "pct": 0.0, "method": "test"})
     return out
 
 
@@ -577,11 +612,14 @@ def test_run_job_writes_the_report_and_autoselects(tmp_path, monkeypatch):
     assert spec.targets == ["acme/widgets", "acme/broken"]
     assert m["ok"] == 1 and m["archives_failed"] == 1 and m["check_report"] == cr.REPORT_NAME
     data = json.loads((out / cr.REPORT_NAME).read_text())
-    assert data["complete"] is True and data["mismatch"] == [] and data["not_migrated"] == ["acme/broken"]
-    e = data["repos"][0]
-    assert e["repo"] == "acme/widgets" and e["valid"] is True and e["profiler_repo"] == "acme/widgets"
-    assert e["prs"]["source_total"] == 1 and e["prs"]["count_match"] is True and e["visibility"] == "private"
-    assert e["loc"]["migration"] == 2 and e["loc"]["ok"] is True
+    assert data["complete"] is True and data["check_these_repos"]["mismatch"] == []
+    assert data["check_these_repos"]["not_migrated"] == ["acme/broken"]
+    e = repos_by_name(data)["acme/widgets"]
+    assert e["valid"] is True and e["vs_user_input"]["profiler"]["input_repo"] == "acme/widgets"
+    assert e["metrics"]["prs"]["source_total"] == 1 and e["metrics"]["prs"]["count_match"] is True
+    assert e["visibility"] == "private"
+    assert e["metrics"]["loc"]["total"]["code"] == 2 and e["vs_user_input"]["profiler"]["loc"]["ok"] is True
+    assert e["ids"]["source_key"].startswith("s1-") and e["ids"]["repo_uid"] in data["repos"]
     assert (out / "profiler-summary.csv").is_file()                 # the run keeps its input
     assert any(l.startswith("  check: acme/widgets · valid") for l in lines)
     assert any("not migrated (1): acme/broken" in l for l in lines)
@@ -605,9 +643,10 @@ def test_no_profiler_still_checks_validity_and_prs(tmp_path, monkeypatch):
     runner.run_job(runner.JobSpec(provider="github", token="tok", run_name="t", targets=["acme/widgets"]),
                    log=lambda s: None)
     data = json.loads((out / cr.REPORT_NAME).read_text())
-    assert data["profiler_file"] is None and data["not_in_profiler"] == [] and data["mismatch"] == []
-    e = data["repos"][0]
-    assert e["valid"] is True and e["prs"]["in_archive"] == 1 and e["loc"]["migration"] is None
+    assert "check_these_repos" not in data and data["user_input"] == {"supplied": []}
+    e = repos_by_name(data)["acme/widgets"]
+    assert e["valid"] is True and e["metrics"]["prs"]["in_archive"] == 1 and e["mismatch_reasons"] == []
+    assert e["metrics"]["loc"]["total"]["code"] == 2          # metrics are computed without any user input
 
 
 def test_resume_keeps_the_profiler_and_tolerances(tmp_path, monkeypatch):
@@ -646,7 +685,7 @@ def test_check_report_route_cannot_escape_the_run_folder(tmp_path, monkeypatch):
     monkeypatch.setattr(app, "outputs_for", lambda comp, *parts: tmp_path.joinpath(*parts))
     run = tmp_path / "run-1"
     run.mkdir()
-    (run / cr.REPORT_NAME).write_text(json.dumps({"mismatch": ["x"], "repos": []}))
+    (run / cr.REPORT_NAME).write_text(json.dumps({"mismatch": ["x"], "repos": {}}))
     client = app.app.test_client()
     r = client.get("/api/check-report/run-1")
     assert r.status_code == 200 and r.get_json()["mismatch"] == ["x"]
