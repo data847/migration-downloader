@@ -97,6 +97,9 @@ def main(argv=None) -> int:
                    help="lh2-tech/repo-metrics output (repo_metrics.csv, repo_metrics_detailed.csv or "
                         "repo_metrics.jsonl) to compare against in check-report.json; may be combined with "
                         "--profiler; with no targets, every repo in it is migrated")
+    p.add_argument("--match", choices=["auto", "profiler", "repo-metrics", "both", "none"], default="auto",
+                   help="what the check matches against: the --profiler output, the --repo-metrics output, both, or none "
+                        "(ignore them; all metrics are still computed). auto (default) uses whichever was supplied")
     p.add_argument("--loc-tolerance", type=float, default=5.0,
                    help="check-report: migration LOC may be this %% below the profiler's loc (default 5)")
     p.add_argument("--pr-tolerance", type=float, default=5.0,
@@ -149,6 +152,7 @@ def main(argv=None) -> int:
         mirror=not args.no_mirror,
         profiler_path=str(args.profiler.expanduser().resolve()) if args.profiler else "",
         repo_metrics_path=str(args.repo_metrics.expanduser().resolve()) if args.repo_metrics else "",
+        match=args.match,
         loc_tolerance_pct=args.loc_tolerance,
         pr_tolerance_pct=args.pr_tolerance,
     )

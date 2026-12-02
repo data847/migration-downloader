@@ -362,6 +362,7 @@ paste a token in the form.
 ./.venv/bin/python cli.py github --file ../github_repos.txt --single-archive
 ./.venv/bin/python cli.py github --profiler summary.csv --loc-tolerance 5 --pr-tolerance 5   # profiled repos + check-report.json
 ./.venv/bin/python cli.py github --repo-metrics repo_metrics_detailed.csv   # repo-metrics output instead of / besides the profiler
+./.venv/bin/python cli.py github --profiler summary.csv --repo-metrics rm.csv --match repo-metrics   # --match profiler|repo-metrics|both|none; default auto = whatever was supplied; none = metrics only, no user input
 ```
 
 Exit status: 0 all archives downloaded, 1 some failed, 2 bad invocation.

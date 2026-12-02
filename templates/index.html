@@ -314,6 +314,14 @@
       <div class="hint" id="profiler-hint">Every repo in it is selected for you, and each archive is checked against it
         as it downloads (<code>check-report.json</code>: valid, public/private, PRs, LOC and merged PRs).</div>
       <div class="row" style="margin-top:10px">
+        <div><label for="match">Match against</label>
+          <select id="match">
+            <option value="auto" selected>Whatever is uploaded</option>
+            <option value="profiler">Codebase Profiler output only</option>
+            <option value="repo-metrics">repo-metrics output only</option>
+            <option value="both">Both</option>
+            <option value="none">Neither (metrics only)</option>
+          </select></div>
         <div><label for="loc_tol">LOC tolerance (%)</label>
           <input type="number" id="loc_tol" value="5" min="0" max="100" step="0.1"></div>
         <div><label for="pr_tol">Merged PR tolerance (%)</label>
@@ -889,6 +897,7 @@ $('form').onsubmit = async (ev) => {
     single_archive: $('single_archive').checked,    verify_checksum: $('verify_checksum').checked,
     profiler_upload: profiler ? profiler.upload : '',
     repo_metrics_upload: repoMetrics ? repoMetrics.upload : '',
+    match: $('match').value,
     loc_tolerance: $('loc_tol').value, pr_tolerance: $('pr_tol').value };
   $('go').disabled = true; $('banner').hidden = true; $('check-banner').hidden = true;
   $('log').textContent = ''; $('results-card').hidden = true; $('extras-card').hidden = true; since = 0;
