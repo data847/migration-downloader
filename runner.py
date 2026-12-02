@@ -127,6 +127,9 @@ def profiler_upload_path(name: str) -> Path:
     return path
 
 
+MATCH_MODES = ("auto", "profiler", "repo-metrics", "both", "none")
+
+
 @dataclass
 class JobSpec:
     provider: str = "github"          # github | gitlab
@@ -169,6 +172,8 @@ class JobSpec:
     # blank -> validity / visibility / PR checks only. Given with no targets, its repos become the targets.
     profiler_path: str = ""
     repo_metrics_path: str = ""       # lh2-tech/repo-metrics output (repo_metrics.csv / _detailed.csv / .jsonl)
+    # which supplied outputs the check matches against: auto (whatever was supplied), profiler, repo-metrics, both, none
+    match: str = "auto"
     loc_tolerance_pct: float = check_report.DEFAULT_TOLERANCE   # migration LOC may be this % below the profiler's
     pr_tolerance_pct: float = check_report.DEFAULT_TOLERANCE    # merged PRs likewise
 
@@ -213,6 +218,7 @@ class JobSpec:
                            if str(data.get("profiler_upload") or "").strip() else ""),
             repo_metrics_path=(str(profiler_upload_path(str(data["repo_metrics_upload"])))
                                if str(data.get("repo_metrics_upload") or "").strip() else ""),
+            match=(str(data.get("match") or "auto").strip().lower() or "auto"),
             loc_tolerance_pct=_pct(data, "loc_tolerance"),
             pr_tolerance_pct=_pct(data, "pr_tolerance"),
         )
@@ -235,6 +241,21 @@ class JobSpec:
             "bitbucket-dc": "BITBUCKET_DC_TOKEN",
         }.get(self.provider, "")
 
+    def apply_match(self) -> None:
+        """Honour the match mode: keep only the outputs it names. Naming one that was not supplied is an error; "none" matches nothing
+        (the metrics are still computed, there is just no user input to compare with)."""
+        if self.match not in MATCH_MODES:
+            raise MigrationError(f"match must be one of {', '.join(MATCH_MODES)}")
+        need = {"profiler": ("profiler",), "repo-metrics": ("repo-metrics",), "both": ("profiler", "repo-metrics")}.get(self.match, ())
+        have = {"profiler": self.profiler_path, "repo-metrics": self.repo_metrics_path}
+        for name in need:
+            if not have[name]:
+                raise MigrationError(f"match is '{self.match}' but no {name} output was supplied")
+        if self.match in {"repo-metrics", "none"}:
+            self.profiler_path = ""
+        if self.match in {"profiler", "none"}:
+            self.repo_metrics_path = ""
+
     def validate(self) -> None:
         if self.provider not in PROVIDERS:
             raise MigrationError(f"provider must be one of {sorted(PROVIDERS)}")
@@ -242,6 +263,7 @@ class JobSpec:
         for name, value in (("loc tolerance", self.loc_tolerance_pct), ("PR tolerance", self.pr_tolerance_pct)):
             if not isinstance(value, (int, float)) or not 0 <= float(value) <= 100:
                 raise MigrationError(f"{name} must be a percentage between 0 and 100")
+        self.apply_match()
         if self.profiler_path:
             rows = check_report.load_profiler(self.profiler_path)     # raises on a missing or unreadable file
             if not self.targets:

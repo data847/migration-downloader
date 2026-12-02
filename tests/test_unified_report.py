@@ -300,3 +300,36 @@ def test_real_scc_all_kinds(tmp_path):
     t = res["loc"]["total"]
     assert (t["code"], t["comment"], t["blank"], t["lines"], t["files"]) == (2, 1, 1, 4, 1)
     assert t["bytes"] > 0 and res["loc"]["by_language"]["Python"]["code"] == 2
+
+
+# ── match mode: which supplied outputs the check matches against ─────────────
+
+def _spec(match, profiler="", metrics=""):
+    from runner import JobSpec
+    return JobSpec(provider="github", targets=["acme/widgets"], match=match, profiler_path=profiler, repo_metrics_path=metrics)
+
+
+def test_match_modes_keep_only_the_named_outputs(tmp_path):
+    p, m = tmp_path / "summary.csv", tmp_path / "repo_metrics.jsonl"
+    for mode, want in {"auto": (str(p), str(m)), "both": (str(p), str(m)), "profiler": (str(p), ""),
+                       "repo-metrics": ("", str(m)), "none": ("", "")}.items():
+        spec = _spec(mode, str(p), str(m))
+        spec.apply_match()
+        assert (spec.profiler_path, spec.repo_metrics_path) == want, mode
+        spec.apply_match()                                   # idempotent: validate runs more than once
+        assert (spec.profiler_path, spec.repo_metrics_path) == want, mode
+
+
+def test_match_mode_naming_a_missing_output_is_an_error(tmp_path):
+    from runner import MigrationError
+    for mode, kw in {"profiler": {"metrics": "x"}, "repo-metrics": {"profiler": "x"}, "both": {"profiler": "x"}}.items():
+        with pytest.raises(MigrationError):
+            _spec(mode, **kw).apply_match()
+    with pytest.raises(MigrationError):
+        _spec("bogus").apply_match()
+
+
+def test_match_none_is_ok_with_nothing_supplied():
+    spec = _spec("none")
+    spec.apply_match()
+    assert spec.match == "none"
