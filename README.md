@@ -402,15 +402,23 @@ output) and lists what to look at.
 
 Optional user input (both may be given; with no repos typed or ticked, every repo in the input is migrated):
 
-- **Codebase Profiler output** (`--profiler PATH`; UI upload above the start button): `summary.csv`, `summary.xlsx`
+- **Codebase Profiler output** (`--profiler PATH`; UI: the **User input** field above the start button): `summary.csv`, `summary.xlsx`
   (needs `openpyxl`) or the profiler's run `.zip`. New profiler columns `repo_uid`, `source_key`, `platform`, `host` are
   used when present; older files match by name.
-- **repo-metrics output** (`--repo-metrics PATH`; UI upload): from `lh2-tech/repo-metrics`, either the slim
+- **repo-metrics output** (`--repo-metrics PATH`; UI: the same **User input** field): from `lh2-tech/repo-metrics`, either the slim
   `repo_metrics.csv` (headers `Repo`, `Logical LOC (excludes blanks & comments)`, `Non-Authored LOC (auto-gen +
   vendored + deps)`, `Duplication Ratio (0.00-1.00)`, `Non-Merge Commit Count`, `Builds & Tests`; name matching only,
   `Repo` is `owner/path`) or the detailed `repo_metrics_detailed.csv` / `repo_metrics.jsonl` (columns `repo`, `platform`,
   `host`, `repo_uid`, `source_key`, `logical_loc`, `non_authored_loc`, `vendored_loc`, `duplication_ratio`,
   `duplication_pct`, `non_merge_commits`, ...). The shape is detected from the header.
+
+In the UI both are one optional **User input** field (choose or drop one or two files; `.csv .xlsx .zip .jsonl .json`).
+The server decides which kind each file is from its *content*, never its name, with the same readers the CLI uses
+(`POST /api/user-input`; repo-metrics is tried first because a detailed repo-metrics CSV also has a `repo` column, then
+the profiler reader, which also reads the profiler's `.zip` / `.xlsx`). A file that is neither is refused with a message
+naming both accepted kinds. Each recognised kind is listed (file name, kind, repos) with its own **Remove** button; a second
+file of the same kind replaces the first. Repos are auto-selected; `Match against` and the tolerances work as before.
+(`/api/profiler` and `/api/repo-metrics` still exist.)
 
 The report records which *kinds* of input were given (`"user_input": {"supplied": ["profiler", "repo_metrics"]}`),
 never their file names or paths. The run folder keeps a copy as `profiler-<name>` / `repo-metrics-<name>` for resume.

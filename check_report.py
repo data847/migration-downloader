@@ -341,6 +341,47 @@ def load_repo_metrics(path) -> List[dict]:
     return rows
 
 
+USER_INPUT_REFUSAL = ("not recognised: attach the Codebase Profiler output (summary.csv, summary.xlsx or its .zip) "
+                      "or the repo-metrics output (repo_metrics.csv, repo_metrics_detailed.csv or repo_metrics.jsonl)")
+
+
+def _sniff_suffix(raw: bytes) -> str:
+    """The container format from the bytes (never the name): .xlsx / .zip, .jsonl or .csv."""
+    if raw[:4] == b"PK\x03\x04":
+        try:
+            with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+                return ".xlsx" if "xl/workbook.xml" in zf.namelist() else ".zip"
+        except zipfile.BadZipFile:
+            return ".zip"
+    head = raw[:4096].decode("utf-8-sig", "replace").lstrip()
+    return ".jsonl" if head.startswith("{") else ".csv"
+
+
+def detect_user_input(raw: bytes, folder, stem: str = "input"):
+    """Classify one uploaded user-input file by its content with the existing readers: returns
+    (kind, path, rows), kind "repo_metrics" or "profiler"; the file is kept in `folder` as <stem><suffix>.
+    repo-metrics is tried first (a detailed repo-metrics CSV also has a `repo` column, so the profiler reader would
+    accept it). Raises MigrationError (USER_INPUT_REFUSAL) and leaves no file when it is neither."""
+    if not raw:
+        raise MigrationError("the file is empty")
+    suffix = _sniff_suffix(raw)
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"{stem}{suffix}"
+    path.write_bytes(raw)
+    try:
+        if suffix in (".csv", ".jsonl"):
+            try:
+                return "repo_metrics", path, load_repo_metrics(path)
+            except MigrationError:
+                if suffix == ".jsonl":
+                    raise
+        return "profiler", path, load_profiler(path)
+    except MigrationError:
+        path.unlink(missing_ok=True)
+        raise MigrationError(USER_INPUT_REFUSAL) from None
+
+
 def rm_key(row: dict) -> str:
     return row.get("repo", "")
 
