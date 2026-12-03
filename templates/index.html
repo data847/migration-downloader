@@ -300,19 +300,24 @@
         <input type="checkbox" id="verify_checksum" checked> Compute SHA-256 of each archive</label>
     </details>
 
-    <fieldset id="repo-metrics-box">
-      <label for="repo-metrics">repo-metrics output (repo_metrics.csv / repo_metrics_detailed.csv / repo_metrics.jsonl) · optional</label>
-      <input type="file" id="repo-metrics" accept=".csv,.jsonl,.json">
-      <div class="inline-act"><button class="ghost" type="button" id="repo-metrics-clear" hidden>Remove repo-metrics output</button></div>
-      <div class="hint" id="repo-metrics-hint">Its repos are selected for you (unless typed or ticked), and each archive is compared with its logical LOC, non-authored LOC and non-merge commits in <code>check-report.json</code>. Can be combined with the profiler output below.</div>
-    </fieldset>
-
-    <fieldset id="profiler-box">
-      <label for="profiler">Codebase Profiler output (summary.csv / .xlsx / .zip) · optional</label>
-      <input type="file" id="profiler" accept=".csv,.xlsx,.zip">
-      <div class="inline-act"><button class="ghost" type="button" id="profiler-clear" hidden>Remove profiler output</button></div>
-      <div class="hint" id="profiler-hint">Every repo in it is selected for you, and each archive is checked against it
-        as it downloads (<code>check-report.json</code>: valid, public/private, PRs, LOC and merged PRs).</div>
+    <fieldset id="user-input-box">
+      <label for="user-input">User input · optional</label>
+      <div id="user-input-drop" style="border:1px dashed var(--line);border-radius:var(--r-card);padding:10px">
+        <input type="file" id="user-input" multiple accept=".csv,.xlsx,.zip,.jsonl,.json">
+        <div class="hint">Choose or drop one or both files: the Codebase Profiler output (<code>summary.csv</code> / <code>.xlsx</code> / <code>.zip</code>)
+          and/or the repo-metrics output (<code>repo_metrics.csv</code> / <code>repo_metrics_detailed.csv</code> / <code>repo_metrics.jsonl</code>).
+          Which is which is detected from the content, not the name. Its repos are selected for you, and each archive is checked against it
+          in <code>check-report.json</code>. A second file of the same kind replaces the first.</div>
+      </div>
+      <div class="hint" id="user-input-msg" role="status"></div>
+      <div id="profiler-row" hidden>
+        <div class="hint" id="profiler-hint"></div>
+        <div class="inline-act"><button class="ghost" type="button" id="profiler-clear">Remove Codebase Profiler output</button></div>
+      </div>
+      <div id="repo-metrics-row" hidden>
+        <div class="hint" id="repo-metrics-hint"></div>
+        <div class="inline-act"><button class="ghost" type="button" id="repo-metrics-clear">Remove repo-metrics output</button></div>
+      </div>
       <div class="row" style="margin-top:10px">
         <div><label for="match">Match against</label>
           <select id="match">
@@ -576,11 +581,11 @@ function fileB64(f){
 }
 function profilerHint(){
   if(!profiler){
-    $('profiler-hint').innerHTML = 'Every repo in it is selected for you, and each archive is checked against it as it downloads (<code>check-report.json</code>: valid, public/private, PRs, LOC and merged PRs).';
+    $('profiler-hint').innerHTML = '';
     return;
   }
   const t = profilerTargets();
-  let html = `<b>${esc(profiler.filename)}</b>: ${plural(profiler.rows, 'row')}, ${plural(t.length, 'repo')} selected for ${esc(provider)} (added to the list above and ticked in Browse).`;
+  let html = `<b>${esc(profiler.filename)}</b> (Codebase Profiler output): ${plural(profiler.rows, 'row')}, ${plural(t.length, 'repo')} selected for ${esc(provider)} (added to the list above and ticked in Browse).`;
   if(profilerMissing && profilerMissing.length)
     html += `<br><span style="color:var(--bad)">Not found on the source (${profilerMissing.length}): ${esc(profilerMissing.join(', '))}</span>`;
   else if(profilerMissing) html += ' All of them were found on the source.';
@@ -597,33 +602,15 @@ function applyProfiler(){
   profilerMissing = null;
   profilerHint();
 }
-$('profiler').onchange = async () => {
-  const f = $('profiler').files[0];
-  if(!f) return;
-  $('profiler-hint').textContent = `reading ${f.name}…`;
-  let res, d;
-  try {
-    res = await fetch('/api/profiler', {method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({filename: f.name, data: await fileB64(f)})});
-    d = await res.json();
-  } catch(e){ d = {error: String(e)}; res = {ok: false}; }
-  if(!res.ok){
-    profiler = null; $('profiler').value = ''; $('profiler-clear').hidden = true;
-    $('profiler-hint').innerHTML = `<span style="color:var(--bad)">${esc(d.error || 'upload failed')}</span>`;
-    return;
-  }
-  profiler = d;
-  $('profiler-clear').hidden = false;
-  applyProfiler();
-};
-$('profiler-clear').onclick = () => {
+function removeProfiler(){
   const gone = new Set(profilerAdded.map(x => x.toLowerCase()));
   $('targets').value = $('targets').value.split('\n').filter(x => !gone.has(x.trim().toLowerCase())).join('\n');
   profilerTargets().forEach(x => pickerSel.delete(x));
   profiler = null; profilerAdded = []; profilerMissing = null;
-  $('profiler').value = ''; $('profiler-clear').hidden = true;
+  $('profiler-row').hidden = true;
   profilerHint();
-};
+}
+$('profiler-clear').onclick = removeProfiler;
 
 /* repo-metrics output: same idea as the profiler's, its own upload */
 let repoMetrics = null;              // {upload, filename, rows, targets}
@@ -633,7 +620,7 @@ const rmTargets = () => repoMetrics
 function rmHint(){
   if(!repoMetrics) return;
   const t = rmTargets();
-  $('repo-metrics-hint').innerHTML = `<b>${esc(repoMetrics.filename)}</b>: ${plural(repoMetrics.rows, 'row')}, ${plural(t.length, 'repo')} selected for ${esc(provider)}.`;
+  $('repo-metrics-hint').innerHTML = `<b>${esc(repoMetrics.filename)}</b> (repo-metrics output): ${plural(repoMetrics.rows, 'row')}, ${plural(t.length, 'repo')} selected for ${esc(provider)}.`;
 }
 function applyRepoMetrics(){
   const t = rmTargets();
@@ -645,33 +632,43 @@ function applyRepoMetrics(){
   t.forEach(x => pickerSel.add(x));
   rmHint();
 }
-$('repo-metrics').onchange = async () => {
-  const f = $('repo-metrics').files[0];
-  if(!f) return;
-  $('repo-metrics-hint').textContent = `reading ${f.name}…`;
-  let res, d;
-  try {
-    res = await fetch('/api/repo-metrics', {method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({filename: f.name, data: await fileB64(f)})});
-    d = await res.json();
-  } catch(e){ d = {error: String(e)}; res = {ok: false}; }
-  if(!res.ok){
-    repoMetrics = null; $('repo-metrics').value = ''; $('repo-metrics-clear').hidden = true;
-    $('repo-metrics-hint').innerHTML = `<span style="color:var(--bad)">${esc(d.error || 'upload failed')}</span>`;
-    return;
-  }
-  repoMetrics = d;
-  $('repo-metrics-clear').hidden = false;
-  applyRepoMetrics();
-};
-$('repo-metrics-clear').onclick = () => {
+function removeRepoMetrics(){
   const gone = new Set(rmAdded.map(x => x.toLowerCase()));
   $('targets').value = $('targets').value.split('\n').filter(x => !gone.has(x.trim().toLowerCase())).join('\n');
   rmTargets().forEach(x => pickerSel.delete(x));
   repoMetrics = null; rmAdded = [];
-  $('repo-metrics').value = ''; $('repo-metrics-clear').hidden = true;
-  $('repo-metrics-hint').textContent = 'Its repos are selected for you, and each archive is compared with it in check-report.json.';
-};
+  $('repo-metrics-row').hidden = true;
+}
+$('repo-metrics-clear').onclick = removeRepoMetrics;
+
+/* the one User input field: each file goes to /api/user-input, the server says which kind it is */
+async function attachUserInput(files){
+  const msgs = [];
+  for(const f of files){
+    $('user-input-msg').textContent = `reading ${f.name}…`;
+    let res, d;
+    try {
+      res = await fetch('/api/user-input', {method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({filename: f.name, data: await fileB64(f)})});
+      d = await res.json();
+    } catch(e){ d = {error: String(e)}; res = {ok: false}; }
+    if(!res.ok){ msgs.push(`<span style="color:var(--bad)">${esc(f.name)}: ${esc(d.error || 'upload failed')}</span>`); continue; }
+    if(d.kind === 'profiler'){
+      if(profiler) removeProfiler();            // a second file of the same kind replaces the first
+      profiler = d; $('profiler-row').hidden = false; applyProfiler();
+    } else {
+      if(repoMetrics) removeRepoMetrics();
+      repoMetrics = d; $('repo-metrics-row').hidden = false; applyRepoMetrics();
+    }
+    msgs.push(`${esc(f.name)}: recognised as ${d.kind === 'profiler' ? 'Codebase Profiler output' : 'repo-metrics output'}, ${plural(d.rows, 'repo')}`);
+  }
+  $('user-input-msg').innerHTML = msgs.join('<br>');
+  $('user-input').value = '';
+}
+$('user-input').onchange = () => attachUserInput(Array.from($('user-input').files));
+const dropBox = $('user-input-drop');
+dropBox.ondragover = e => { e.preventDefault(); };
+dropBox.ondrop = e => { e.preventDefault(); attachUserInput(Array.from(e.dataTransfer.files)); };
 
 /* the check-report banner, at the top of the run: mismatches in red, with the report to download */
 function renderCheck(check){

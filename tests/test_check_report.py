@@ -696,6 +696,6 @@ def test_check_report_route_cannot_escape_the_run_folder(tmp_path, monkeypatch):
 def test_page_has_the_profiler_upload_and_the_mismatch_banner():
     import app
     html = app.app.test_client().get("/").get_data(as_text=True)
-    for needle in ('id="profiler"', 'id="loc_tol"', 'id="pr_tol"', 'id="check-banner"', "/api/check-report/",
+    for needle in ('id="user-input"', 'id="loc_tol"', 'id="pr_tol"', 'id="check-banner"', "/api/check-report/",
                    "profiler_upload", "Mismatch: "):
         assert needle in html

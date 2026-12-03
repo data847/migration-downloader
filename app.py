@@ -482,6 +482,29 @@ def repo_metrics_upload():
     return jsonify(upload=name, filename=filename, rows=len(rows), targets=targets)
 
 
+@app.post("/api/user-input")
+def user_input_upload():
+    """One upload box for both optional inputs. JSON body {filename, data: base64}; the server decides from the
+    content whether it is the Codebase Profiler output or the repo-metrics output (never from the name) and answers
+    like /api/profiler or /api/repo-metrics, plus `kind` ("profiler" | "repo_metrics")."""
+    body = _body()
+    filename = os.path.basename(str(body.get("filename") or "").replace("\\", "/")).strip()
+    try:
+        raw = base64.b64decode(str(body.get("data") or ""), validate=True)
+    except (binascii.Error, ValueError):
+        return jsonify(error="the upload is not valid base64"), 400
+    folder = outputs_for(COMPONENT, PROFILER_UPLOADS)
+    stem = "".join(ch if ch.isalnum() or ch in "-._" else "-" for ch in Path(filename).stem).strip("-.")[:80]
+    try:
+        kind, path, rows = check_report.detect_user_input(raw, folder, f"{uuid.uuid4().hex}-{stem or 'input'}")
+    except MigrationError as exc:
+        return jsonify(error=str(exc)), 400
+    to_targets = (check_report.targets_from_profiler if kind == "profiler"
+                  else check_report.targets_from_repo_metrics)
+    targets = {p: to_targets(rows, p) for p in ("github", "gitlab", "bitbucket")}
+    return jsonify(kind=kind, upload=path.name, filename=filename, rows=len(rows), targets=targets)
+
+
 @app.get("/api/archive-zip/<run>")
 def archive_zip(run: str):
     """The whole run as a zip of zips: one zip per target (archive, for-check CSV
