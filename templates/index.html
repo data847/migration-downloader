@@ -386,8 +386,8 @@ to whatever is in flight.</pre>
     <div class="card" id="extras-card" hidden>
       <h2>Extras &amp; export jobs
         <span class="acts">
-          <span id="bundle-links"></span>
-          <a class="ghost hot" id="zip2" href="#" hidden>⬇ Download everything (.zip)</a>
+          <button class="ghost" type="button" id="indiv-open" hidden>Download individual repos</button>
+          <a class="ghost hot" id="zip2" href="#" hidden>⬇ Download output</a>
         </span>
       </h2>
       <div class="hint" style="margin:0 0 8px">Files are on the server at
@@ -481,6 +481,17 @@ to whatever is in flight.</pre>
     <footer>
       <span class="hint" id="opts-note" style="margin:0">Heavy ones pull wikis and CI logs and can be large.</span>
     </footer>
+  </div>
+</div>
+
+<div class="backdrop" id="indiv-backdrop" hidden>
+  <div class="picker dlg" role="dialog" aria-modal="true" aria-labelledby="indiv-title">
+    <header>
+      <strong id="indiv-title">Download individual repos</strong>
+      <button class="ghost" type="button" id="indiv-close">Close</button>
+    </header>
+    <div class="list" id="indiv-list"></div>
+    <footer><span class="hint" id="indiv-sub" style="margin:0"></span></footer>
   </div>
 </div>
 
@@ -675,6 +686,7 @@ dropBox.ondrop = e => { e.preventDefault(); attachUserInput(Array.from(e.dataTra
 
 /* the check-report banner, at the top of the run: mismatches in red, with the report to download */
 function renderCheck(check){
+  lastCheck = check || null;
   const b = $('check-banner');
   if(!check || !check.run){ b.hidden = true; return; }
   const mm = check.mismatch || [], nm = check.not_migrated || [], np = check.not_in_profiler || [];
@@ -786,10 +798,42 @@ function renderExtrasResults(manifest){
   $('zip2').hidden = !rows.length && !(manifest.archives || []).some(a => a.ok);
   $('zip2').href = `/api/archive-zip/${encodeURIComponent(run)}`;
   loadBundles(run, manifest);
-  $('bundle-links').innerHTML = bundleInfo.bundles.map(n =>
-    `<a class="ghost" href="/api/archive-bundle/${encodeURIComponent(run)}/${encodeURIComponent(n)}">⬇ ${esc(n)}</a> `).join('');
+  lastRun = {run, manifest};
+  $('indiv-open').hidden = !bundleInfo.bundles.length && !(manifest.archives || []).some(a => a.ok);
+  if(!$('indiv-backdrop').hidden) renderIndiv();
   $('extras-where').textContent = (manifest.output_dir || '') + '/extras/';
 }
+/* "Download individual repos": one row per repo (archive, standalone bundle), plus the run's check report and run files */
+let lastRun = null, lastCheck = null;
+function renderIndiv(){
+  if(!lastRun) return;
+  const {run, manifest} = lastRun, R = encodeURIComponent(run);
+  const link = (href, label, title) => `<a class="ghost" href="${href}"${title ? ` title="${esc(title)}"` : ''}>⬇ ${esc(label)}</a>`;
+  const row = (name, meta, links) => `<div class="item" style="cursor:default"><span class="name">${esc(name)}</span>`
+    + `<span class="meta">${esc(meta || '')}</span><span style="display:flex;gap:6px;flex-wrap:wrap">${links}</span></div>`;
+  const rows = [];
+  const runLinks = [];
+  if(lastCheck && lastCheck.run) runLinks.push(link(`/api/check-report/${encodeURIComponent(lastCheck.run)}`, 'Check report'));
+  if(bundleInfo.bundles.includes('run-files.zip')) runLinks.push(link(`/api/archive-bundle/${R}/run-files.zip`, 'run-files.zip', 'manifest and other top-level run files'));
+  if(runLinks.length) rows.push(row('This run', 'check report · manifest', runLinks.join('')));
+  const mapped = new Set();
+  (manifest.archives || []).filter(a => a.ok).forEach(a => {
+    const file = a.path ? a.path.split('/').pop() : '', b = bundleInfo.by_archive[file];
+    if(b) mapped.add(b);
+    rows.push(row(a.target, a.size,
+      link(`/api/archive/${R}/${encodeURIComponent(file)}`, 'Archive')
+      + (b ? link(`/api/archive-bundle/${R}/${encodeURIComponent(b)}`, 'Bundle', `${b}: archive + for-check + extras, standalone`) : '')));
+  });
+  bundleInfo.bundles.filter(n => n !== 'run-files.zip' && !mapped.has(n)).forEach(n =>
+    rows.push(row(n.replace(/\.zip$/, ''), 'extras', link(`/api/archive-bundle/${R}/${encodeURIComponent(n)}`, 'Bundle', 'extras, standalone'))));
+  $('indiv-list').innerHTML = rows.join('') || '<div class="note">Nothing to download yet.</div>';
+  $('indiv-sub').textContent = `${rows.length} item${rows.length === 1 ? '' : 's'} · run ${run}`;
+}
+function closeIndiv(){ $('indiv-backdrop').hidden = true; }
+$('indiv-open').onclick = () => { renderIndiv(); $('indiv-backdrop').hidden = false; };
+$('indiv-close').onclick = closeIndiv;
+$('indiv-backdrop').onclick = (e) => { if(e.target === $('indiv-backdrop')) closeIndiv(); };
+
 /* standalone per-repo bundles: fetched once per run and finished-archive count */
 let bundleInfo = {key: '', by_archive: {}, bundles: []};
 function loadBundles(run, manifest){
@@ -1028,7 +1072,7 @@ $('issues-copy').onclick = async () => {
   catch(e){ $('issues-copy').textContent = 'Copy failed'; }
   setTimeout(() => { $('issues-copy').textContent = 'Copy summary'; }, 1500);
 };
-document.addEventListener('keydown', e => { if(e.key === 'Escape'){ closeIssues(); if(!$('opts-backdrop').hidden) closeOpts(); } });
+document.addEventListener('keydown', e => { if(e.key === 'Escape'){ closeIssues(); closeIndiv(); if(!$('opts-backdrop').hidden) closeOpts(); } });
 
 /* ── browse / select repos, orgs and groups ──────────────────────────── */
 function discoverBody(kind){
