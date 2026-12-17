@@ -49,6 +49,7 @@ from migration_api import (  # noqa: E402
 
 import bitbucket  # noqa: E402,F401  (registers the bitbucket collectors)
 import bitbucket_archive  # noqa: E402
+import codecommit  # noqa: E402,F401  (registers the codecommit collectors)
 import redact  # noqa: E402
 import ratelimit  # noqa: E402
 from safety import MIN_FREE_MB, check_disk, http_url, require_valid_target, trusted_api_base, valid_target  # noqa: E402
@@ -57,13 +58,15 @@ from supplementary import REGISTRY, Ctx, resolve_names  # noqa: E402
 import supplementary  # noqa: E402
 
 COMPONENT = "migration-downloader"
-PROVIDERS = {"github", "gitlab", "bitbucket", "bitbucket-dc"}
+PROVIDERS = {"github", "gitlab", "bitbucket", "bitbucket-dc", "codecommit"}
 load_env()
 
 
 def _strip_url(target: str) -> str:
     """The repo path from a clone/web URL, else the target as typed."""
     target = target.strip()
+    if "codecommit" in target:
+        return codecommit.normalise(target)
     path = urlparse(target).path if target.startswith(("http://", "https://")) else target
     path = path.strip("/")
     return path[:-4] if path.endswith(".git") else path
@@ -78,6 +81,15 @@ def _parse_owner_repo(target: str) -> str:
         raise MigrationError(
             f"'{target}' should be owner/repo (the owner tells personal repos from an org's)")
     return path
+
+
+def _codecommit_env_token() -> str:
+    """CODECOMMIT_TOKEN as is, else AWS_ACCESS_KEY_ID:AWS_SECRET_ACCESS_KEY[:AWS_SESSION_TOKEN] from the environment."""
+    token = env("CODECOMMIT_TOKEN")
+    if token:
+        return token
+    key, secret = env("AWS_ACCESS_KEY_ID"), env("AWS_SECRET_ACCESS_KEY")
+    return f"{key}:{secret}" + (f":{env('AWS_SESSION_TOKEN')}" if env("AWS_SESSION_TOKEN") else "") if key and secret else ""
 
 
 def _int(data: dict, key: str, default: int) -> int:
@@ -231,6 +243,7 @@ class JobSpec:
             "gitlab": gitlab_token,
             "bitbucket": lambda: env("BITBUCKET_TOKEN", "BB_TOKEN"),
             "bitbucket-dc": lambda: env("BITBUCKET_DC_TOKEN", "BITBUCKET_TOKEN"),
+            "codecommit": _codecommit_env_token,
         }.get(self.provider, lambda: "")()
 
     def token_env_hint(self) -> str:
@@ -239,6 +252,7 @@ class JobSpec:
             "gitlab": "GITLAB_TOKEN",
             "bitbucket": "BITBUCKET_TOKEN / BB_TOKEN",
             "bitbucket-dc": "BITBUCKET_DC_TOKEN",
+            "codecommit": "CODECOMMIT_TOKEN, or AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY",
         }.get(self.provider, "")
 
     def apply_match(self) -> None:
@@ -290,7 +304,11 @@ class JobSpec:
                     _parse_owner_repo(target)     # every target must say who owns it
         for target in self.targets:
             require_valid_target(_strip_url(target))
-        if self.provider == "bitbucket" and not self.extras and not self.mirror:
+        if self.provider == "codecommit":
+            codecommit.parse_token(self.resolved_token() or "a:b")      # shape check only; never echoes the token
+            for target in self.targets:
+                codecommit._check_repo(_strip_url(target))
+        if self.provider in {"bitbucket", "codecommit"} and not self.extras and not self.mirror:
             raise MigrationError("Bitbucket Cloud has no export archive: keep the git mirror on, or pass extras (e.g. all, pullrequests)")
         if self.provider == "bitbucket-dc":
             if not self.api_base:
@@ -419,6 +437,8 @@ def run_job(
         export_jobs = _run_bitbucket_dc(spec, token, dest_dir, log, cancelled)
     elif spec.provider == "bitbucket" and spec.mirror:
         results = _run_bitbucket_mirrors(spec, token, dest_dir, log, cancelled, **kw)
+    elif spec.provider == "codecommit" and spec.mirror:
+        results = _run_codecommit_mirrors(spec, token, dest_dir, log, cancelled, **kw)
 
     manifest_path = dest_dir / "manifest.json"
     previous = _load_manifest(manifest_path) if spec.skip_done else None
@@ -1102,6 +1122,35 @@ def _run_bitbucket_mirrors(spec, token, dest_dir, log, cancelled, checks=None) -
     return results
 
 
+def _run_codecommit_mirrors(spec, token, dest_dir, log, cancelled, checks=None) -> List[ArchiveResult]:
+    """AWS CodeCommit: each repo's full git history by `git clone --mirror`, signed per repo, packed as <repo>.tar.gz
+    (holding <repo>.git/) and recorded as the target's archive. The review data comes from the API extras."""
+    results: List[ArchiveResult] = []
+    for index, raw in enumerate(spec.targets, 1):
+        target = _strip_url(raw).strip("/")
+        result = ArchiveResult(target=target, meta={"kind": "git-mirror"})
+        log("")
+        log(f"[{index}/{len(spec.targets)}] {target}: git mirror")
+        try:
+            if cancelled and cancelled():
+                raise MigrationError("cancelled")
+            done = existing_archive(dest_dir, safe_name(target)) if spec.skip_done else None
+            if done:
+                log(f"  already cloned ({human(done.stat().st_size)}) — skipping")
+                result.skipped, result.path, result.bytes = True, done, done.stat().st_size
+            else:
+                check_disk(dest_dir, MIN_FREE_MB, what=f"the mirror of {target}")
+                dest = codecommit.mirror_archive(target, token, spec.api_base, dest_dir, log)
+                result.path, result.bytes, result.state = dest, dest.stat().st_size, "mirrored"
+                log(f"  saved {dest.name} ({human(result.bytes)})")
+        except MigrationError as exc:
+            result.error = brief_error(exc)
+            log(f"  ERROR {result.error}")
+        _run_checks(checks, result, [target], log)
+        results.append(result)
+    return results
+
+
 def _run_bitbucket_dc(spec, token, dest_dir, log, cancelled) -> List[dict]:
     """Preview / start / cancel the Data Center export job. The tar stays on the
     server's shared home, so there is nothing to download."""
@@ -1149,6 +1198,8 @@ def _extras_context(spec, token, log):
                 target = urlparse(target).path.strip("/")
             return target[:-4] if target.endswith(".git") else target
         return cloud_headers(token), (spec.api_base or BITBUCKET_CLOUD_BASE).rstrip("/"), normalise
+    if spec.provider == "codecommit":
+        return {}, spec.api_base, codecommit.normalise
     return (BitbucketDCExport(token, spec.api_base)._headers, spec.api_base.rstrip("/"),
             lambda t: t.strip().strip("/"))
 
@@ -1185,6 +1236,8 @@ def _run_extras(spec, token, dest_dir, log, cancelled, checkpoint=None, previous
         _warn_per_commit_cost(names, log, mirrored=bool(archives))
     headers, api_base, normalise = _extras_context(spec, token, log)
     shared: dict = {"bb_archives": dict(archives or {})}
+    if spec.provider == "codecommit":
+        shared["cc_git"] = {"dest_dir": dest_dir, "use": bool(spec.mirror), "bare": {}}
     records: List[dict] = []
     login = ""
     if spec.provider == "github" and spec.scope == "auto":
@@ -1248,6 +1301,9 @@ def _run_extras(spec, token, dest_dir, log, cancelled, checkpoint=None, previous
                 log(f"  {record['extra']}: ERROR {record['error']}")
         if checkpoint:
             checkpoint(records)
+    if spec.provider == "codecommit":
+        for target in list(shared["cc_git"]["bare"]):
+            codecommit.release_git(shared, target)       # the unpacked mirrors are only needed by refs / commits
     return records
 
 

@@ -55,6 +55,7 @@ DEFAULT_API_HOSTS = {
     "gitlab": {"gitlab.com"},
     "bitbucket": {"api.bitbucket.org"},
     "bitbucket-dc": set(),
+    "codecommit": set(),     # any codecommit.<region>.amazonaws.com is trusted, see trusted_api_base
 }
 
 
@@ -69,6 +70,8 @@ def trusted_api_base(provider: str, api_base: str) -> bool:
     if not api_base:
         return True
     host = (urllib.parse.urlparse(api_base).hostname or "").lower()
+    if provider == "codecommit" and re.fullmatch(r"codecommit(?:-fips)?\.[a-z0-9-]+\.amazonaws\.com(?:\.cn)?", host):
+        return True
     return host in DEFAULT_API_HOSTS.get(provider, set()) | _env_hosts("MD_TRUSTED_API_HOSTS")
 
 

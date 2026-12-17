@@ -36,6 +36,7 @@ from runner import COMPONENT, PROFILER_UPLOADS, JobSpec, issues_from_manifest, l
 import check_report  # noqa: E402
 from supplementary import HEAVY, REGISTRY  # noqa: E402
 import bitbucket  # noqa: E402
+import codecommit  # noqa: E402
 import bundle  # noqa: E402
 import jobstore  # noqa: E402
 import ratelimit  # noqa: E402
@@ -155,6 +156,7 @@ def index():
         gitlab_env=mask(gitlab_token()) if gitlab_token() else "",
         bitbucket_env=_env_hint("bitbucket"),
         bitbucket_dc_env=_env_hint("bitbucket-dc"),
+        codecommit_env=_env_hint("codecommit"),
     )
 
 
@@ -250,6 +252,7 @@ def job_log(job_id: str):
     host = spec.get("api_base") or {
         "github": "https://api.github.com",
         "bitbucket": "https://api.bitbucket.org/2.0",
+        "codecommit": f"https://{codecommit.api_host(codecommit.region_of())}",
     }.get(spec.get("provider"), "https://gitlab.com")
     header = [
         "# migration-downloader run log",
@@ -359,6 +362,8 @@ def discover():
                 result = bitbucket.cloud_repos_page(token, page, workspace=owner)
         elif provider == "bitbucket-dc":
             result = bitbucket.dc_repos_page(token, api_base, page)
+        elif provider == "codecommit":
+            result = codecommit.repos_page(token, page, api_base)
         elif provider == "github":
             client = GitHubMigration(token, scope="org" if scope == "org" else "user",
                                      org=owner or "x",

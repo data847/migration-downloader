@@ -11,6 +11,7 @@
   ./.venv/bin/python cli.py bitbucket ws/repo --skip-extras commit-comments,test-reports
   ./.venv/bin/python cli.py bitbucket ws/repo --extras none         # the archive alone
   ./.venv/bin/python cli.py github org/repo --per-repo-bundles      # + standalone <target>.zip per repo
+  ./.venv/bin/python cli.py codecommit my-repo --extras all         # AWS CodeCommit (AKIA…:secret token)
   ./.venv/bin/python cli.py bitbucket-dc PROJ/repo --api-base https://bb.example.com
   ./.venv/bin/python cli.py github --profiler summary.csv           # every profiled repo + check-report.json
 """

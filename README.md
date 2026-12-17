@@ -31,6 +31,7 @@ each failure is listed under the run's issues.
 | GitLab | personal access token: `api` (it includes `read_api` and `read_repository`) | **Maintainer** or Owner on each project |
 | Bitbucket Cloud | API token with scopes, 8 scopes: `read:user:bitbucket`, `read:workspace:bitbucket`, `read:repository:bitbucket`, `read:pullrequest:bitbucket`, `read:pipeline:bitbucket`, `admin:repository:bitbucket`, `read:webhook:bitbucket`, `read:snippet:bitbucket` | member of the workspace; **admin** on the repos for branch restrictions, pipelines config and webhooks; workspace admin for workspace webhooks |
 | Bitbucket Data Center | HTTP access token with **Repository read** (Project read for a whole project) | **system admin** for the export job |
+| AWS CodeCommit | AWS access keys of an IAM user/role pasted as `AKIA…:<secret>[:<session token>]` (or `CODECOMMIT_TOKEN`, or `AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY` in `.env`); or the IAM user's HTTPS Git credentials as `user:password` (mirror only) | IAM policy: `codecommit:GitPull`, `GetRepository`, `ListRepositories`, `ListBranches`, `GetBranch`, `ListPullRequests`, `GetPullRequest`, `GetCommentsForPullRequest`, `ListAssociatedApprovalRuleTemplatesForRepository`, `GetApprovalRuleTemplate`, `GetRepositoryTriggers`, `ListTagsForResource` |
 
 A GitHub repository owned by **someone else's personal account** cannot be
 exported at all, whatever the scopes: GitHub only lets an account export its own
@@ -127,6 +128,30 @@ no longer work (removed July 2026).
 | Project lookup | `GET /rest/api/1.0/projects/<key>` | Project read |
 | `archive` | repository archive download | Repository read |
 | Export job (start, preview, status, messages, cancel) | `POST /rest/api/1.0/migration/exports`, `…/preview`, `GET …/<job>`, `…/<job>/messages`, `POST …/<job>/cancel` | **system admin** (from Atlassian's documentation; not yet tried against a live server) |
+
+### AWS CodeCommit
+
+CodeCommit has no export archive, so it works like Bitbucket Cloud: every repo is `git clone --mirror`ed (packed as
+`<repo>.tar.gz` holding `<repo>.git/`) and the review data git does not hold is read over the API. Nothing writes to a
+repository. AWS closed CodeCommit to new customers in July 2024; existing accounts still work.
+
+```bash
+./.venv/bin/python cli.py codecommit my-repo other-repo --extras all
+./.venv/bin/python cli.py codecommit my-repo --api-base https://codecommit.eu-west-1.amazonaws.com
+```
+
+A target is the repository name (a `https://git-codecommit.<region>.amazonaws.com/v1/repos/<name>` URL is accepted).
+CodeCommit is regional: the region comes from `--api-base` (the Another region box in the UI), else `AWS_REGION`, else
+us-east-1. With access keys, git is signed with SigV4 the way `git-remote-codecommit` does it and the API calls are signed
+the same way (stdlib only, no boto3). With HTTPS Git credentials the mirror works but the API does not accept them, so
+browse and the API extras report why they could not run.
+
+Extras: `repo-metadata`, `branches`, `pullrequests`, `pr-comments`, `approval-rules`, `triggers`, `tags` (API) and `refs`,
+`commits` (read from the mirror, no API calls). All of them are in `all`.
+
+**Unverified:** SigV4 is checked against AWS's published key-derivation vector and the rest only offline against a local
+bare repo and a stubbed API; it has never run against a live CodeCommit account. The git-signature format and the exact
+IAM actions are from AWS's documentation.
 
 ### Bitbucket: making the token and pasting it
 

@@ -221,6 +221,7 @@
       <button type="button" data-provider="github" aria-pressed="true">GitHub</button>
       <button type="button" data-provider="gitlab" aria-pressed="false">GitLab</button>
       <button type="button" data-provider="bitbucket" aria-pressed="false">Bitbucket</button>
+      <button type="button" data-provider="codecommit" aria-pressed="false">CodeCommit</button>
     </div>
 
     <fieldset style="margin-top:14px">
@@ -511,7 +512,8 @@ to whatever is in flight.</pre>
 
 <script>
 const ENV = { github: {{ github_env|tojson }}, gitlab: {{ gitlab_env|tojson }},
-  bitbucket: {{ bitbucket_env|tojson }}, 'bitbucket-dc': {{ bitbucket_dc_env|tojson }} };
+  bitbucket: {{ bitbucket_env|tojson }}, 'bitbucket-dc': {{ bitbucket_dc_env|tojson }},
+  codecommit: {{ codecommit_env|tojson }} };
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? '').replace(/[&<>"]/g, c =>
   ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
@@ -534,20 +536,24 @@ function syncVisibility(){
   const gh = provider === 'github';
   const bb = provider === 'bitbucket', dc = provider === 'bitbucket-dc';
   const bbAny = bb || dc;
-  $('targets-label').textContent = dc ? 'Repositories (PROJECT_KEY/repo-slug, one per line)'
+  const cc = provider === 'codecommit';
+  $('targets-label').textContent = cc ? 'Repositories (CodeCommit repository name, one per line)' : dc ? 'Repositories (PROJECT_KEY/repo-slug, one per line)'
     : bb ? 'Repositories (workspace/repo, one per line)'
     : gh ? 'Repositories (owner/repo, one per line — personal and org repos can be mixed)'
     : 'Projects (namespace/project, one per line)';
-  $('targets').placeholder = dc ? 'PROJ/my-repo' : bb ? 'my-workspace/my-repo'
+  $('targets').placeholder = cc ? 'my-repo' : dc ? 'PROJ/my-repo' : bb ? 'my-workspace/my-repo'
     : gh ? 'google/guava' : 'group/subgroup/project';
   $('api_base').placeholder = gh ? 'https://api.github.com' : 'https://gitlab.com';
-  $('token-label').textContent = bbAny ? 'API / access token' : 'Personal access token';
-  $('token').placeholder = dc ? 'HTTP access token, or leave blank to use .env'
+  $('token-label').textContent = cc ? 'AWS access keys' : bbAny ? 'API / access token' : 'Personal access token';
+  $('token').placeholder = cc ? 'AKIA…:SECRET_KEY[:SESSION_TOKEN]  ·  or IAM Git credentials user:password'
+    : dc ? 'HTTP access token, or leave blank to use .env'
     : bb ? 'email@example.com:API_TOKEN  ·  or an access token on its own'
     : 'paste PAT, or leave blank to use .env';
-  $('go').textContent = bb ? 'Collect repo data' : dc ? 'Run export & download' : 'Start migration & download';
+  $('go').textContent = (bb || cc) ? 'Collect repo data' : dc ? 'Run export & download' : 'Start migration & download';
   $('dc_job_id').hidden = $('dc_action').value !== 'cancel';
-  $('targets-hint').innerHTML = dc
+  $('targets-hint').innerHTML = cc
+    ? 'CodeCommit has no export archive, so each repo is mirrored with git and its pull requests, branches, approval rules and triggers are read over the API. Needs AWS access keys (<code>AKIA…:secret</code>); IAM HTTPS Git credentials (<code>user:password</code>) can mirror but not read the API extras.'
+    : dc
     ? 'Needs a system-admin token. Starts the server-side export job and also saves a per-repo zip.'
     : bb
     ? 'Bitbucket Cloud has no export archive, so this collects repo data over the API instead. Use a user API token (<code>email:token</code> or a bare access token) with the scopes listed in the README.'
@@ -555,12 +561,14 @@ function syncVisibility(){
     ? 'Your own repos and any org\'s repos in one list; the owner decides which migration API is used. PAT needs <code>repo</code> + <code>user</code>, plus <code>admin:org</code> and an Owner or Migrator role for org repos. Full URLs and <code>.git</code> suffixes are accepted.'
     : 'PAT needs <code>api</code> + <code>write_repository</code>. Numeric project IDs and nested subgroups work.';
   const gh2 = provider === 'github';
-  $('host-cloud').textContent = gh2 ? 'github.com' : bbAny ? 'bitbucket.org' : 'gitlab.com';
-  $('host-self').textContent = gh2 ? 'GitHub Enterprise' : bbAny ? 'Data Center (self-hosted)' : 'Self-hosted GitLab';
+  $('host-cloud').textContent = cc ? 'Default region' : gh2 ? 'github.com' : bbAny ? 'bitbucket.org' : 'gitlab.com';
+  $('host-self').textContent = cc ? 'Another region' : gh2 ? 'GitHub Enterprise' : bbAny ? 'Data Center (self-hosted)' : 'Self-hosted GitLab';
   $('host-wrap').hidden = host !== 'self';
-  $('api_base').placeholder = dc ? 'https://bitbucket.example.com'
+  $('api_base').placeholder = cc ? 'https://codecommit.eu-west-1.amazonaws.com' : dc ? 'https://bitbucket.example.com'
     : gh2 ? 'https://github.example.com/api/v3' : 'https://gitlab.example.com';
-  $('host-hint').innerHTML = dc
+  $('host-hint').innerHTML = cc
+    ? 'The region endpoint, <code>https://codecommit.&lt;region&gt;.amazonaws.com</code>. Left alone, the run uses <code>AWS_REGION</code>, else us-east-1.'
+    : dc
     ? 'Server root, no <code>/rest/api</code> — that is appended for you.'
     : gh2
     ? 'Enterprise API root — usually <code>https://&lt;host&gt;/api/v3</code>.'
@@ -568,7 +576,7 @@ function syncVisibility(){
   $('pick-repos').textContent = gh2 || bbAny ? 'Browse & select repos…' : 'Browse & select projects…';
   // Bitbucket Cloud can no longer list repos across workspaces (CHANGE-2770): its Browse & select opens the workspaces
   $('pick-repos').hidden = bb;
-  $('pick-ws').hidden = dc;
+  $('pick-ws').hidden = dc || cc;
   $('pick-ws').textContent = gh2 ? 'Browse orgs & personal…' : bb ? 'Browse workspaces…' : 'Browse groups & personal…';
   const env = ENV[provider];
   $('token-hint').innerHTML = env
@@ -1096,6 +1104,7 @@ async function openPicker(mode, owner = null, keepSelection = false){
     ? (isOwners ? 'organizations' : 'repositories (yours and your orgs\')')
     : provider === 'bitbucket' ? 'repositories (every workspace you belong to)'
     : provider === 'bitbucket-dc' ? 'repositories (the ones this token can read)'
+    : provider === 'codecommit' ? 'repositories (in this region)'
     : (isOwners ? 'groups' : ($('group').value.trim() ? `projects in ${$('group').value.trim()}` : 'your projects'));
   $('picker-title').textContent = `Select ${noun}`;
   $('picker-add').hidden = mode === 'owners' || (mode === 'workspaces' && !pickerSel.size && !keepSelection);
