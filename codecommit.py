@@ -130,13 +130,13 @@ def sign_api(creds: dict, region: str, body: str, target: str, now: Optional[_dt
 
 def git_password(creds: dict, region: str, repo: str, now: Optional[_dt.datetime] = None) -> Tuple[str, str]:
     """(username, password) for git over HTTPS signed with SigV4, as git-remote-codecommit builds them. The password is
-    `<timestamp>Z<signature>` and is only accepted for a few minutes, so it is made right before each git command."""
+    `<timestamp>Z<signature>`; the timestamp is signed WITHOUT its Z (checked against the AWS CLI) but sent with it. It is only accepted for a few minutes, so it is made right before each git command."""
     now = now or _now()
     stamp, date = now.strftime("%Y%m%dT%H%M%S"), now.strftime("%Y%m%d")
     path = f"/v1/repos/{repo}"
     canonical = f"GIT\n{path}\n\nhost:{git_host(region)}\n\nhost\n"
     scope = f"{date}/{region}/{SERVICE}/aws4_request"
-    to_sign = "\n".join(["AWS4-HMAC-SHA256", stamp + "Z", scope, hashlib.sha256(canonical.encode()).hexdigest()])
+    to_sign = "\n".join(["AWS4-HMAC-SHA256", stamp, scope, hashlib.sha256(canonical.encode()).hexdigest()])
     sig = hmac.new(signing_key(creds["secret"], date, region), to_sign.encode(), hashlib.sha256).hexdigest()
     user = creds["key_id"] + (f"%{creds['session']}" if creds.get("session") else "")
     return user, f"{stamp}Z{sig}"

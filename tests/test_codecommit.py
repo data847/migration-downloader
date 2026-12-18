@@ -93,6 +93,13 @@ def test_api_and_git_signatures_are_deterministic_and_carry_the_session_token():
     assert h == codecommit.sign_api(creds, "us-east-1", "{}", "ListRepositories", now)
     user, pw = codecommit.git_password(creds, "us-east-1", "shop", now)
     assert user == "AKIAIOSFODNN7EXAMPLE%SESSION" and pw.startswith("20261217T100000Z") and len(pw) == 16 + 64
+    # the signed timestamp has no Z (AWS CLI behaviour); only the password carries it
+    import hashlib, hmac
+    canonical = "GIT\n/v1/repos/shop\n\nhost:git-codecommit.us-east-1.amazonaws.com\n\nhost\n"
+    to_sign = "\n".join(["AWS4-HMAC-SHA256", "20261217T100000", "20261217/us-east-1/codecommit/aws4_request",
+                         hashlib.sha256(canonical.encode()).hexdigest()])
+    key = codecommit.signing_key(creds["secret"], "20261217", "us-east-1")
+    assert pw[16:] == hmac.new(key, to_sign.encode(), hashlib.sha256).hexdigest()
 
 
 def test_a_run_mirrors_with_signed_git_credentials_and_never_puts_the_secret_in_the_url(outputs, fake_git):
