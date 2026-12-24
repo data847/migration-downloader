@@ -838,7 +838,7 @@ class GitLabExport:
         return _download(url, dest, headers=self._headers, log=self.log, info=self.download_info)
 
     # -- relations export (direct-transfer format, one file per relation) ---
-    RELATION_DONE, RELATION_FAILED = 2, 3
+    RELATION_DONE, RELATION_FAILED = 1, -1     # GitLab: 0 started, 1 finished, -1 failed
 
     def relations_export(self, project: str, dest_dir: Path, *, interval: int = 15,
                          timeout: int = 3600, cancelled=None) -> List[Path]:
